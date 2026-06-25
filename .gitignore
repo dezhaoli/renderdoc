@@ -48,3 +48,9 @@ qrenderdoc/3rdparty/pyside
 .DS_Store
 plugins-*/
 __pycache__
+build*/
+.idea/
+
+# Local AI assistant project data
+.codebuddy/
+CLAUDE.md
