@@ -95,6 +95,18 @@ bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJso
   cmds.append(QStringLiteral("replay.get_root_actions"));
   cmds.append(QStringLiteral("replay.set_frame_event"));
   cmds.append(QStringLiteral("ctx.get_action"));
+  cmds.append(QStringLiteral("replay.get_pipeline_summary"));
+  cmds.append(QStringLiteral("replay.get_used_descriptors"));
+  cmds.append(QStringLiteral("replay.get_shader_reflection"));
+  cmds.append(QStringLiteral("replay.disassemble_shader"));
+  cmds.append(QStringLiteral("replay.get_cbuffer_contents"));
+  cmds.append(QStringLiteral("replay.get_textures"));
+  cmds.append(QStringLiteral("replay.get_buffers"));
+  cmds.append(QStringLiteral("replay.get_texture_data"));
+  cmds.append(QStringLiteral("replay.get_buffer_data"));
+  cmds.append(QStringLiteral("replay.fetch_counters"));
+  cmds.append(QStringLiteral("ctx.get_resource_name"));
+  cmds.append(QStringLiteral("gui.load_capture"));
 
   QJsonObject obj;
   obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
@@ -432,5 +444,839 @@ bool AutomationBridge::cmd_ctx_get_action(const QJsonObject &params, QJsonValue 
   }
 
   result = serializeAction(*a, m_Ctx.GetStructuredFile(), false);
+  return true;
+}
+
+// ============================================================================
+// P2: pipeline / shader / resource introspection
+// ============================================================================
+
+namespace
+{
+QJsonValue serializeDescriptor(const Descriptor &d)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("type"), ToQStr(d.type));
+  obj.insert(QStringLiteral("resource"), mcp::jsonResourceId(d.resource));
+  if(d.view != ResourceId())
+    obj.insert(QStringLiteral("view"), mcp::jsonResourceId(d.view));
+  if(d.format.type != ResourceFormatType::Undefined)
+    obj.insert(QStringLiteral("format"), QString(d.format.Name()));
+  if(d.byteOffset != 0)
+    obj.insert(QStringLiteral("byteOffset"), (qint64)d.byteOffset);
+  if(d.byteSize != 0)
+    obj.insert(QStringLiteral("byteSize"), (qint64)d.byteSize);
+  if(d.firstMip != 0)
+    obj.insert(QStringLiteral("firstMip"), d.firstMip);
+  if(d.numMips != 1)
+    obj.insert(QStringLiteral("numMips"), d.numMips);
+  if(d.firstSlice != 0)
+    obj.insert(QStringLiteral("firstSlice"), d.firstSlice);
+  if(d.numSlices != 1)
+    obj.insert(QStringLiteral("numSlices"), d.numSlices);
+  if(d.textureType != TextureType::Unknown)
+    obj.insert(QStringLiteral("textureType"), ToQStr(d.textureType));
+  return obj;
+}
+
+QJsonValue serializeSamplerDescriptor(const SamplerDescriptor &s)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("object"), mcp::jsonResourceId(s.object));
+  obj.insert(QStringLiteral("addressU"), ToQStr(s.addressU));
+  obj.insert(QStringLiteral("addressV"), ToQStr(s.addressV));
+  obj.insert(QStringLiteral("addressW"), ToQStr(s.addressW));
+  obj.insert(QStringLiteral("filter"), ToQStr(s.filter));
+  obj.insert(QStringLiteral("compareFunction"), ToQStr(s.compareFunction));
+  obj.insert(QStringLiteral("maxAnisotropy"), s.maxAnisotropy);
+  obj.insert(QStringLiteral("minLOD"), s.minLOD);
+  obj.insert(QStringLiteral("maxLOD"), s.maxLOD);
+  obj.insert(QStringLiteral("mipBias"), s.mipBias);
+  return obj;
+}
+
+QJsonValue serializeUsedDescriptor(const UsedDescriptor &u, bool isSampler)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("stage"), ToQStr(u.access.stage));
+  obj.insert(QStringLiteral("type"), ToQStr(u.access.type));
+  obj.insert(QStringLiteral("index"), (qint64)u.access.index);
+  obj.insert(QStringLiteral("arrayElement"), (qint64)u.access.arrayElement);
+  if(isSampler)
+    obj.insert(QStringLiteral("sampler"), serializeSamplerDescriptor(u.sampler));
+  else
+    obj.insert(QStringLiteral("descriptor"), serializeDescriptor(u.descriptor));
+  return obj;
+}
+
+ShaderStage parseStage(const QString &s, bool &ok)
+{
+  ok = true;
+  QString lo = s.toLower();
+  if(lo == lit("vertex")) return ShaderStage::Vertex;
+  if(lo == lit("hull")) return ShaderStage::Hull;
+  if(lo == lit("domain")) return ShaderStage::Domain;
+  if(lo == lit("geometry")) return ShaderStage::Geometry;
+  if(lo == lit("pixel") || lo == lit("fragment")) return ShaderStage::Pixel;
+  if(lo == lit("compute")) return ShaderStage::Compute;
+  ok = false;
+  return ShaderStage::Vertex;
+}
+
+QJsonValue serializeShaderResource(const ShaderResource &r)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("name"), QString(r.name));
+  obj.insert(QStringLiteral("descriptorType"), ToQStr(r.descriptorType));
+  obj.insert(QStringLiteral("fixedBindNumber"), (qint64)r.fixedBindNumber);
+  obj.insert(QStringLiteral("fixedBindSetOrSpace"), (qint64)r.fixedBindSetOrSpace);
+  obj.insert(QStringLiteral("bindArraySize"), (qint64)r.bindArraySize);
+  obj.insert(QStringLiteral("isReadOnly"), r.isReadOnly);
+  obj.insert(QStringLiteral("isTexture"), r.isTexture);
+  return obj;
+}
+
+QJsonValue serializeConstantBlock(const ConstantBlock &cb)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("name"), QString(cb.name));
+  obj.insert(QStringLiteral("fixedBindNumber"), (qint64)cb.fixedBindNumber);
+  obj.insert(QStringLiteral("fixedBindSetOrSpace"), (qint64)cb.fixedBindSetOrSpace);
+  obj.insert(QStringLiteral("bindArraySize"), (qint64)cb.bindArraySize);
+  obj.insert(QStringLiteral("byteSize"), (qint64)cb.byteSize);
+  obj.insert(QStringLiteral("variableCount"), (qint64)cb.variables.size());
+  return obj;
+}
+
+QJsonValue serializeShaderVariable(const ShaderVariable &v)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("name"), QString(v.name));
+  obj.insert(QStringLiteral("type"), ToQStr(v.type));
+  obj.insert(QStringLiteral("rows"), v.rows);
+  obj.insert(QStringLiteral("columns"), v.columns);
+
+  QJsonArray vals;
+  int count = qMin((int)(v.rows * v.columns), 16);
+  if(v.type == VarType::Float)
+  {
+    for(int i = 0; i < count; i++)
+      vals.append(v.value.f32v[i]);
+  }
+  else if(v.type == VarType::SInt || v.type == VarType::SShort || v.type == VarType::SByte ||
+          v.type == VarType::SLong)
+  {
+    for(int i = 0; i < count; i++)
+      vals.append((qint64)v.value.s32v[i]);
+  }
+  else if(v.type == VarType::UInt || v.type == VarType::UShort || v.type == VarType::UByte ||
+          v.type == VarType::ULong)
+  {
+    for(int i = 0; i < count; i++)
+      vals.append((qint64)v.value.u32v[i]);
+  }
+  if(!vals.isEmpty())
+    obj.insert(QStringLiteral("value"), vals);
+
+  if(!v.members.empty())
+  {
+    QJsonArray members;
+    for(const ShaderVariable &m : v.members)
+      members.append(serializeShaderVariable(m));
+    obj.insert(QStringLiteral("members"), members);
+  }
+  return obj;
+}
+
+QJsonValue serializeTextureDescription(const TextureDescription &t)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(t.resourceId));
+  obj.insert(QStringLiteral("type"), ToQStr(t.type));
+  obj.insert(QStringLiteral("format"), QString(t.format.Name()));
+  obj.insert(QStringLiteral("dimension"), (qint64)t.dimension);
+  obj.insert(QStringLiteral("width"), (qint64)t.width);
+  obj.insert(QStringLiteral("height"), (qint64)t.height);
+  obj.insert(QStringLiteral("depth"), (qint64)t.depth);
+  obj.insert(QStringLiteral("arraysize"), (qint64)t.arraysize);
+  obj.insert(QStringLiteral("mips"), (qint64)t.mips);
+  obj.insert(QStringLiteral("msSamp"), (qint64)t.msSamp);
+  obj.insert(QStringLiteral("byteSize"), (qint64)t.byteSize);
+  obj.insert(QStringLiteral("cubemap"), t.cubemap);
+  obj.insert(QStringLiteral("creationFlags"), (qint64)(uint32_t)t.creationFlags);
+  return obj;
+}
+
+QJsonValue serializeBufferDescription(const BufferDescription &b)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(b.resourceId));
+  obj.insert(QStringLiteral("length"), (qint64)b.length);
+  obj.insert(QStringLiteral("creationFlags"), (qint64)(uint32_t)b.creationFlags);
+  return obj;
+}
+}    // namespace
+
+bool AutomationBridge::cmd_replay_get_pipeline_summary(const QJsonObject &params,
+                                                       QJsonValue &result, int &errCode,
+                                                       QString &errMsg)
+{
+  bool hasEid = params.contains(QStringLiteral("event_id"));
+  qint64 eid = hasEid ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+
+  QJsonObject obj;
+  bool ok = replayInvoke(errCode, errMsg, [&obj, hasEid, eid, this](IReplayController *r) {
+    if(hasEid)
+      r->SetFrameEvent((uint32_t)eid, true);
+
+    APIProperties props = r->GetAPIProperties();
+    const PipeState &pipe = m_Ctx.CurPipelineState();
+
+    obj.insert(QStringLiteral("api"), ToQStr(props.pipelineType));
+    obj.insert(QStringLiteral("eventId"), (qint64)m_Ctx.CurEvent());
+    obj.insert(QStringLiteral("graphicsPipeline"),
+               mcp::jsonResourceId(pipe.GetGraphicsPipelineObject()));
+    obj.insert(QStringLiteral("computePipeline"),
+               mcp::jsonResourceId(pipe.GetComputePipelineObject()));
+    obj.insert(QStringLiteral("topology"), ToQStr(pipe.GetPrimitiveTopology()));
+
+    QJsonObject shaders;
+    const ShaderStage kStages[] = {ShaderStage::Vertex,   ShaderStage::Hull,
+                                   ShaderStage::Domain,   ShaderStage::Geometry,
+                                   ShaderStage::Pixel,    ShaderStage::Compute};
+    const char *kStageNames[] = {"vertex", "hull", "domain", "geometry", "pixel", "compute"};
+    for(size_t i = 0; i < sizeof(kStages) / sizeof(kStages[0]); i++)
+    {
+      ResourceId sid = pipe.GetShader(kStages[i]);
+      if(sid != ResourceId())
+      {
+        QJsonObject s;
+        s.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(sid));
+        s.insert(QStringLiteral("entryPoint"), QString(pipe.GetShaderEntryPoint(kStages[i])));
+        shaders.insert(QString::fromLatin1(kStageNames[i]), s);
+      }
+    }
+    obj.insert(QStringLiteral("shaders"), shaders);
+
+    QJsonArray rts;
+    rdcarray<Descriptor> outputs = pipe.GetOutputTargets();
+    for(int i = 0; i < outputs.count(); i++)
+    {
+      if(outputs[i].resource != ResourceId())
+      {
+        QJsonObject o;
+        o.insert(QStringLiteral("index"), i);
+        o.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(outputs[i].resource));
+        if(outputs[i].format.type != ResourceFormatType::Undefined)
+          o.insert(QStringLiteral("format"), QString(outputs[i].format.Name()));
+        rts.append(o);
+      }
+    }
+    obj.insert(QStringLiteral("renderTargets"), rts);
+
+    Descriptor depth = pipe.GetDepthTarget();
+    if(depth.resource != ResourceId())
+      obj.insert(QStringLiteral("depthTarget"), serializeDescriptor(depth));
+
+    QJsonArray viewports;
+    for(uint32_t i = 0; i < 16; i++)
+    {
+      Viewport v = pipe.GetViewport(i);
+      QJsonObject vp;
+      vp.insert(QStringLiteral("index"), (qint64)i);
+      vp.insert(QStringLiteral("x"), v.x);
+      vp.insert(QStringLiteral("y"), v.y);
+      vp.insert(QStringLiteral("width"), v.width);
+      vp.insert(QStringLiteral("height"), v.height);
+      vp.insert(QStringLiteral("minDepth"), v.minDepth);
+      vp.insert(QStringLiteral("maxDepth"), v.maxDepth);
+      vp.insert(QStringLiteral("enabled"), v.enabled);
+      viewports.append(vp);
+      if(!v.enabled)
+        break;
+    }
+    obj.insert(QStringLiteral("viewports"), viewports);
+  });
+  if(!ok) return false;
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_used_descriptors(const QJsonObject &params,
+                                                       QJsonValue &result, int &errCode,
+                                                       QString &errMsg)
+{
+  bool hasEid = params.contains(QStringLiteral("event_id"));
+  qint64 eid = hasEid ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+
+  QString stageStr;
+  if(!mcp::requireString(params, QStringLiteral("stage"), stageStr, errCode, errMsg))
+    return false;
+  bool stageOk = false;
+  ShaderStage stage = parseStage(stageStr, stageOk);
+  if(!stageOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid stage: ") + stageStr;
+    return false;
+  }
+  QString category = params.value(QStringLiteral("category")).toString(QStringLiteral("all"));
+  bool onlyUsed = params.value(QStringLiteral("only_used")).toBool(false);
+
+  QJsonArray ro, rw, samplers, cbufs;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    if(hasEid)
+      r->SetFrameEvent((uint32_t)eid, true);
+    const PipeState &pipe = m_Ctx.CurPipelineState();
+    if(category == lit("all") || category == lit("read_only") || category == lit("ro"))
+      for(const UsedDescriptor &u : pipe.GetReadOnlyResources(stage, onlyUsed))
+        ro.append(serializeUsedDescriptor(u, false));
+    if(category == lit("all") || category == lit("read_write") || category == lit("rw"))
+      for(const UsedDescriptor &u : pipe.GetReadWriteResources(stage, onlyUsed))
+        rw.append(serializeUsedDescriptor(u, false));
+    if(category == lit("all") || category == lit("samplers"))
+      for(const UsedDescriptor &u : pipe.GetSamplers(stage, onlyUsed))
+        samplers.append(serializeUsedDescriptor(u, true));
+    if(category == lit("all") || category == lit("constant_blocks") || category == lit("cb"))
+      for(const UsedDescriptor &u : pipe.GetConstantBlocks(stage, onlyUsed))
+        cbufs.append(serializeUsedDescriptor(u, false));
+  });
+  if(!ok) return false;
+  QJsonObject obj;
+  obj.insert(QStringLiteral("readOnly"), ro);
+  obj.insert(QStringLiteral("readWrite"), rw);
+  obj.insert(QStringLiteral("samplers"), samplers);
+  obj.insert(QStringLiteral("constantBlocks"), cbufs);
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_shader_reflection(const QJsonObject &params,
+                                                        QJsonValue &result, int &errCode,
+                                                        QString &errMsg)
+{
+  bool hasEid = params.contains(QStringLiteral("event_id"));
+  qint64 eid = hasEid ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+  QString stageStr;
+  if(!mcp::requireString(params, QStringLiteral("stage"), stageStr, errCode, errMsg))
+    return false;
+  bool stageOk = false;
+  ShaderStage stage = parseStage(stageStr, stageOk);
+  if(!stageOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid stage: ") + stageStr;
+    return false;
+  }
+
+  QJsonObject obj;
+  bool found = false;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    if(hasEid)
+      r->SetFrameEvent((uint32_t)eid, true);
+    const PipeState &pipe = m_Ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl) return;
+    found = true;
+    obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(refl->resourceId));
+    obj.insert(QStringLiteral("entryPoint"), QString(refl->entryPoint));
+    obj.insert(QStringLiteral("stage"), ToQStr(refl->stage));
+    obj.insert(QStringLiteral("encoding"), ToQStr(refl->encoding));
+    QJsonArray a;
+    for(const ShaderResource &res : refl->readOnlyResources)
+      a.append(serializeShaderResource(res));
+    obj.insert(QStringLiteral("readOnlyResources"), a);
+    QJsonArray b;
+    for(const ShaderResource &res : refl->readWriteResources)
+      b.append(serializeShaderResource(res));
+    obj.insert(QStringLiteral("readWriteResources"), b);
+    QJsonArray c;
+    for(const ConstantBlock &cb : refl->constantBlocks)
+      c.append(serializeConstantBlock(cb));
+    obj.insert(QStringLiteral("constantBlocks"), c);
+    QJsonArray samps;
+    for(const ShaderSampler &s : refl->samplers)
+    {
+      QJsonObject sj;
+      sj.insert(QStringLiteral("name"), QString(s.name));
+      sj.insert(QStringLiteral("fixedBindNumber"), (qint64)s.fixedBindNumber);
+      sj.insert(QStringLiteral("fixedBindSetOrSpace"), (qint64)s.fixedBindSetOrSpace);
+      sj.insert(QStringLiteral("bindArraySize"), (qint64)s.bindArraySize);
+      samps.append(sj);
+    }
+    obj.insert(QStringLiteral("samplers"), samps);
+    if(refl->dispatchThreadsDimension[0] != 0)
+    {
+      QJsonArray dt;
+      dt.append((qint64)refl->dispatchThreadsDimension[0]);
+      dt.append((qint64)refl->dispatchThreadsDimension[1]);
+      dt.append((qint64)refl->dispatchThreadsDimension[2]);
+      obj.insert(QStringLiteral("dispatchThreadsDimension"), dt);
+    }
+  });
+  if(!ok) return false;
+  if(!found)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = QStringLiteral("no shader bound at stage '%1'").arg(stageStr);
+    return false;
+  }
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_disassemble_shader(const QJsonObject &params, QJsonValue &result,
+                                                     int &errCode, QString &errMsg)
+{
+  bool hasEid = params.contains(QStringLiteral("event_id"));
+  qint64 eid = hasEid ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+  QString stageStr;
+  if(!mcp::requireString(params, QStringLiteral("stage"), stageStr, errCode, errMsg))
+    return false;
+  bool stageOk = false;
+  ShaderStage stage = parseStage(stageStr, stageOk);
+  if(!stageOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid stage: ") + stageStr;
+    return false;
+  }
+  QString targetReq = params.value(QStringLiteral("target")).toString();
+
+  QJsonObject obj;
+  bool reflMissing = false, noTargets = false;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    if(hasEid)
+      r->SetFrameEvent((uint32_t)eid, true);
+    const PipeState &pipe = m_Ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl) { reflMissing = true; return; }
+    rdcarray<rdcstr> targets = r->GetDisassemblyTargets(true);
+    if(targets.empty()) { noTargets = true; return; }
+    rdcstr useTarget = targets[0];
+    QJsonArray ta;
+    for(const rdcstr &t : targets)
+      ta.append(QString(t));
+    if(!targetReq.isEmpty())
+    {
+      for(const rdcstr &t : targets)
+      {
+        if(QString(t).contains(targetReq, Qt::CaseInsensitive))
+        {
+          useTarget = t;
+          break;
+        }
+      }
+    }
+    rdcstr disasm = r->DisassembleShader(pipe.GetGraphicsPipelineObject(), refl, useTarget);
+    obj.insert(QStringLiteral("target"), QString(useTarget));
+    obj.insert(QStringLiteral("targets"), ta);
+    obj.insert(QStringLiteral("disassembly"), QString(disasm));
+  });
+  if(!ok) return false;
+  if(reflMissing)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = QStringLiteral("no shader bound at stage '%1'").arg(stageStr);
+    return false;
+  }
+  if(noTargets)
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("no disassembly targets available");
+    return false;
+  }
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_cbuffer_contents(const QJsonObject &params,
+                                                       QJsonValue &result, int &errCode,
+                                                       QString &errMsg)
+{
+  bool hasEid = params.contains(QStringLiteral("event_id"));
+  qint64 eid = hasEid ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+  QString stageStr;
+  if(!mcp::requireString(params, QStringLiteral("stage"), stageStr, errCode, errMsg))
+    return false;
+  bool stageOk = false;
+  ShaderStage stage = parseStage(stageStr, stageOk);
+  if(!stageOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid stage: ") + stageStr;
+    return false;
+  }
+  qint64 idx = 0;
+  if(!mcp::requireInt(params, QStringLiteral("cbuffer_index"), idx, errCode, errMsg))
+    return false;
+  qint64 arrIdx = params.value(QStringLiteral("array_index")).toVariant().toLongLong();
+
+  QJsonArray variables;
+  bool reflMissing = false, noBuf = false;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    if(hasEid)
+      r->SetFrameEvent((uint32_t)eid, true);
+    const PipeState &pipe = m_Ctx.CurPipelineState();
+    const ShaderReflection *refl = pipe.GetShaderReflection(stage);
+    if(!refl || idx < 0 || idx >= (qint64)refl->constantBlocks.size())
+    {
+      reflMissing = true;
+      return;
+    }
+    UsedDescriptor cb = pipe.GetConstantBlock(stage, (uint32_t)idx, (uint32_t)arrIdx);
+    if(cb.descriptor.resource == ResourceId()) { noBuf = true; return; }
+    rdcarray<ShaderVariable> vars = r->GetCBufferVariableContents(
+        pipe.GetGraphicsPipelineObject(), refl->resourceId, stage, refl->entryPoint, (uint32_t)idx,
+        cb.descriptor.resource, cb.descriptor.byteOffset, cb.descriptor.byteSize);
+    for(const ShaderVariable &v : vars)
+      variables.append(serializeShaderVariable(v));
+  });
+  if(!ok) return false;
+  if(reflMissing)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("no reflection or invalid cbuffer_index");
+    return false;
+  }
+  if(noBuf)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("no constant buffer bound at that slot");
+    return false;
+  }
+  QJsonObject obj;
+  obj.insert(QStringLiteral("variables"), variables);
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_textures(const QJsonObject & /*p*/, QJsonValue &result,
+                                               int &errCode, QString &errMsg)
+{
+  QJsonArray arr;
+  bool ok = replayInvoke(errCode, errMsg, [&arr](IReplayController *r) {
+    for(const TextureDescription &t : r->GetTextures())
+      arr.append(serializeTextureDescription(t));
+  });
+  if(!ok) return false;
+  QJsonObject obj;
+  obj.insert(QStringLiteral("textures"), arr);
+  obj.insert(QStringLiteral("count"), arr.size());
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_buffers(const QJsonObject & /*p*/, QJsonValue &result,
+                                              int &errCode, QString &errMsg)
+{
+  QJsonArray arr;
+  bool ok = replayInvoke(errCode, errMsg, [&arr](IReplayController *r) {
+    for(const BufferDescription &b : r->GetBuffers())
+      arr.append(serializeBufferDescription(b));
+  });
+  if(!ok) return false;
+  QJsonObject obj;
+  obj.insert(QStringLiteral("buffers"), arr);
+  obj.insert(QStringLiteral("count"), arr.size());
+  result = obj;
+  return true;
+}
+
+// ============================================================================
+// P3: large data fetches (texture / buffer raw bytes, base64 inline).
+// ============================================================================
+
+bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJsonValue &result,
+                                                   int &errCode, QString &errMsg)
+{
+  quint64 wanted = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("resource_id")), wanted, errCode,
+                                 errMsg))
+    return false;
+  qint64 mip = params.value(QStringLiteral("mip")).toVariant().toLongLong();
+  qint64 slice = params.value(QStringLiteral("slice")).toVariant().toLongLong();
+  qint64 sample = params.value(QStringLiteral("sample")).toVariant().toLongLong();
+  bool hasDepth = params.contains(QStringLiteral("depth_slice"));
+  qint64 depthSlice = hasDepth ? params.value(QStringLiteral("depth_slice")).toVariant().toLongLong() : 0;
+
+  QJsonObject obj;
+  bool notFound = false, badMip = false, badSlice = false;
+
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    rdcarray<TextureDescription> texs = r->GetTextures();
+    const TextureDescription *tex = NULL;
+    for(const TextureDescription &t : texs)
+    {
+      if(mcp::resourceIdMatchesNumber(t.resourceId, wanted))
+      {
+        tex = &t;
+        break;
+      }
+    }
+    if(!tex) { notFound = true; return; }
+    if(mip < 0 || mip >= (qint64)tex->mips) { badMip = true; return; }
+
+    uint32_t maxSlices = tex->arraysize;
+    if(tex->cubemap) maxSlices = tex->arraysize * 6;
+    if(slice < 0 || (maxSlices > 1 && slice >= (qint64)maxSlices)) { badSlice = true; return; }
+
+    uint32_t mipW = qMax(1u, tex->width >> (uint32_t)mip);
+    uint32_t mipH = qMax(1u, tex->height >> (uint32_t)mip);
+    uint32_t mipD = qMax(1u, tex->depth >> (uint32_t)mip);
+
+    Subresource sub;
+    sub.mip = (uint32_t)mip;
+    sub.slice = (uint32_t)slice;
+    sub.sample = (uint32_t)sample;
+
+    bytebuf data = r->GetTextureData(tex->resourceId, sub);
+
+    bool is3d = tex->depth > 1;
+    uint32_t outDepth = is3d ? mipD : 1;
+    int sliceStart = 0, sliceEnd = (int)data.size();
+    if(is3d && hasDepth)
+    {
+      if(depthSlice < 0 || depthSlice >= (qint64)mipD)
+      {
+        badSlice = true;
+        return;
+      }
+      int bytesPerSlice = (int)data.size() / (int)mipD;
+      sliceStart = (int)depthSlice * bytesPerSlice;
+      sliceEnd = sliceStart + bytesPerSlice;
+      outDepth = 1;
+    }
+
+    obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(tex->resourceId));
+    obj.insert(QStringLiteral("width"), (qint64)mipW);
+    obj.insert(QStringLiteral("height"), (qint64)mipH);
+    obj.insert(QStringLiteral("depth"), (qint64)outDepth);
+    obj.insert(QStringLiteral("mip"), mip);
+    obj.insert(QStringLiteral("slice"), slice);
+    obj.insert(QStringLiteral("sample"), sample);
+    if(hasDepth) obj.insert(QStringLiteral("depthSlice"), depthSlice);
+    obj.insert(QStringLiteral("format"), QString(tex->format.Name()));
+    obj.insert(QStringLiteral("is3d"), is3d);
+    obj.insert(QStringLiteral("dataLength"), (qint64)(sliceEnd - sliceStart));
+
+    QByteArray ba((const char *)data.data() + sliceStart, sliceEnd - sliceStart);
+    obj.insert(QStringLiteral("contentBase64"), QString::fromLatin1(ba.toBase64()));
+  });
+
+  if(!ok) return false;
+  if(notFound)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("texture not found");
+    return false;
+  }
+  if(badMip)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid mip");
+    return false;
+  }
+  if(badSlice)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid slice / depth_slice");
+    return false;
+  }
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_buffer_data(const QJsonObject &params, QJsonValue &result,
+                                                  int &errCode, QString &errMsg)
+{
+  quint64 wanted = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("resource_id")), wanted, errCode,
+                                 errMsg))
+    return false;
+  qint64 offset = params.value(QStringLiteral("offset")).toVariant().toLongLong();
+  qint64 length = params.value(QStringLiteral("length")).toVariant().toLongLong();
+
+  QJsonObject obj;
+  bool notFound = false;
+
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    const BufferDescription *buf = NULL;
+    rdcarray<BufferDescription> bufs = r->GetBuffers();
+    for(const BufferDescription &b : bufs)
+    {
+      if(mcp::resourceIdMatchesNumber(b.resourceId, wanted))
+      {
+        buf = &b;
+        break;
+      }
+    }
+    if(!buf) { notFound = true; return; }
+
+    uint64_t actualLen = length > 0 ? (uint64_t)length : buf->length;
+    bytebuf data = r->GetBufferData(buf->resourceId, (uint64_t)offset, actualLen);
+
+    obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(buf->resourceId));
+    obj.insert(QStringLiteral("length"), (qint64)data.size());
+    obj.insert(QStringLiteral("totalSize"), (qint64)buf->length);
+    obj.insert(QStringLiteral("offset"), offset);
+    QByteArray ba((const char *)data.data(), (int)data.size());
+    obj.insert(QStringLiteral("contentBase64"), QString::fromLatin1(ba.toBase64()));
+  });
+  if(!ok) return false;
+  if(notFound)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("buffer not found");
+    return false;
+  }
+  result = obj;
+  return true;
+}
+
+// ============================================================================
+// P4: counters / ctx / GUI helpers
+// ============================================================================
+
+bool AutomationBridge::cmd_replay_fetch_counters(const QJsonObject &params, QJsonValue &result,
+                                                 int &errCode, QString &errMsg)
+{
+  // Default to EventGPUDuration which is what RenderDocMCP's get_action_timings
+  // needs. Counters are passed by name string; this matches what RenderDoc's
+  // Python API uses.
+  QJsonArray reqCounters = params.value(QStringLiteral("counters")).toArray();
+
+  QJsonObject obj;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    rdcarray<GPUCounter> available = r->EnumerateCounters();
+
+    rdcarray<GPUCounter> request;
+    if(reqCounters.isEmpty())
+    {
+      // Default: EventGPUDuration if available.
+      for(GPUCounter c : available)
+      {
+        if(c == GPUCounter::EventGPUDuration)
+        {
+          request.push_back(c);
+          break;
+        }
+      }
+    }
+    else
+    {
+      for(const QJsonValue &v : reqCounters)
+      {
+        QString name = v.toString();
+        // Match by stringified enum name (e.g. "EventGPUDuration").
+        for(GPUCounter c : available)
+        {
+          if(QString(ToQStr(c)) == name)
+          {
+            request.push_back(c);
+            break;
+          }
+        }
+      }
+    }
+
+    QJsonArray avail;
+    for(GPUCounter c : available)
+      avail.append(QString(ToQStr(c)));
+    obj.insert(QStringLiteral("availableCounters"), avail);
+
+    if(request.empty())
+    {
+      obj.insert(QStringLiteral("results"), QJsonArray());
+      return;
+    }
+
+    QJsonArray descs;
+    for(GPUCounter c : request)
+    {
+      CounterDescription d = r->DescribeCounter(c);
+      QJsonObject dj;
+      dj.insert(QStringLiteral("counter"), QString(ToQStr(c)));
+      dj.insert(QStringLiteral("name"), QString(d.name));
+      dj.insert(QStringLiteral("unit"), ToQStr(d.unit));
+      dj.insert(QStringLiteral("resultType"), ToQStr(d.resultType));
+      descs.append(dj);
+    }
+    obj.insert(QStringLiteral("descriptions"), descs);
+
+    rdcarray<CounterResult> results = r->FetchCounters(request);
+    QJsonArray out;
+    for(const CounterResult &res : results)
+    {
+      QJsonObject rj;
+      rj.insert(QStringLiteral("eventId"), (qint64)res.eventId);
+      rj.insert(QStringLiteral("counter"), (qint64)(uint32_t)res.counter);
+      // Counter values are union-typed; emit double (most common for durations).
+      rj.insert(QStringLiteral("value"), res.value.d);
+      out.append(rj);
+    }
+    obj.insert(QStringLiteral("results"), out);
+  });
+  if(!ok) return false;
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_ctx_get_resource_name(const QJsonObject &params, QJsonValue &result,
+                                                 int &errCode, QString &errMsg)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+  quint64 wanted = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("resource_id")), wanted, errCode,
+                                 errMsg))
+    return false;
+
+  // Walk the resource list to find a matching id. ResourceId cannot be
+  // synthesised from a uint64, so we round-trip via the textual form.
+  const rdcarray<ResourceDescription> &resList = m_Ctx.GetResources();
+  for(const ResourceDescription &rd : resList)
+  {
+    if(mcp::resourceIdMatchesNumber(rd.resourceId, wanted))
+    {
+      QJsonObject obj;
+      obj.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(rd.resourceId));
+      obj.insert(QStringLiteral("name"), QString(m_Ctx.GetResourceName(rd.resourceId)));
+      obj.insert(QStringLiteral("autoGenerated"),
+                 m_Ctx.IsAutogeneratedName(rd.resourceId));
+      obj.insert(QStringLiteral("type"), ToQStr(rd.type));
+      result = obj;
+      return true;
+    }
+  }
+  errCode = RDMCP_ERR_INVALID_PARAMS;
+  errMsg = lit("resource not found");
+  return false;
+}
+
+bool AutomationBridge::cmd_gui_load_capture(const QJsonObject &params, QJsonValue &result,
+                                            int &errCode, QString &errMsg)
+{
+  QString path;
+  if(!mcp::requireString(params, QStringLiteral("path"), path, errCode, errMsg))
+    return false;
+
+  // ctx.LoadCapture is a UI-thread operation; this bridge command runs on the
+  // UI thread already (Qt event loop dispatches socket readyRead), so we can
+  // call it directly. The actual replay setup happens asynchronously after
+  // return; the client should poll get_capture_status.
+  ReplayOptions opts;
+  m_Ctx.LoadCapture(rdcstr(path.toUtf8().constData()), opts,
+                    rdcstr(path.toUtf8().constData()), false, true);
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("ok"), true);
+  obj.insert(QStringLiteral("path"), path);
+  obj.insert(QStringLiteral("hint"), QStringLiteral("loading is asynchronous; poll get_capture_status"));
+  result = obj;
   return true;
 }

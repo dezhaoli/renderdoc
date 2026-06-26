@@ -106,6 +106,36 @@ private:
   bool cmd_ctx_get_action(const QJsonObject &params, QJsonValue &result, int &errCode,
                           QString &errMsg);
 
+  // P2: pipeline / shader / resource introspection.
+  bool cmd_replay_get_pipeline_summary(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                       QString &errMsg);
+  bool cmd_replay_get_used_descriptors(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                       QString &errMsg);
+  bool cmd_replay_get_shader_reflection(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                        QString &errMsg);
+  bool cmd_replay_disassemble_shader(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                     QString &errMsg);
+  bool cmd_replay_get_cbuffer_contents(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                       QString &errMsg);
+  bool cmd_replay_get_textures(const QJsonObject &params, QJsonValue &result, int &errCode,
+                               QString &errMsg);
+  bool cmd_replay_get_buffers(const QJsonObject &params, QJsonValue &result, int &errCode,
+                              QString &errMsg);
+
+  // P3: large data fetches.
+  bool cmd_replay_get_texture_data(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                   QString &errMsg);
+  bool cmd_replay_get_buffer_data(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                  QString &errMsg);
+
+  // P4: counters + GUI / ctx helpers used by Python composer.
+  bool cmd_replay_fetch_counters(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                 QString &errMsg);
+  bool cmd_ctx_get_resource_name(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                 QString &errMsg);
+  bool cmd_gui_load_capture(const QJsonObject &params, QJsonValue &result, int &errCode,
+                            QString &errMsg);
+
   ICaptureContext &m_Ctx;
   QLocalServer *m_Server = NULL;
   QString m_ServerName;

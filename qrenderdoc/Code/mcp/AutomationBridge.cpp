@@ -250,6 +250,30 @@ void AutomationBridge::dispatch(QLocalSocket *client, const QJsonObject &req)
     ok = cmd_replay_set_frame_event(params, result, errCode, errMsg);
   else if(method == QStringLiteral("ctx.get_action"))
     ok = cmd_ctx_get_action(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_pipeline_summary"))
+    ok = cmd_replay_get_pipeline_summary(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_used_descriptors"))
+    ok = cmd_replay_get_used_descriptors(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_shader_reflection"))
+    ok = cmd_replay_get_shader_reflection(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.disassemble_shader"))
+    ok = cmd_replay_disassemble_shader(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_cbuffer_contents"))
+    ok = cmd_replay_get_cbuffer_contents(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_textures"))
+    ok = cmd_replay_get_textures(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_buffers"))
+    ok = cmd_replay_get_buffers(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_texture_data"))
+    ok = cmd_replay_get_texture_data(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_buffer_data"))
+    ok = cmd_replay_get_buffer_data(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.fetch_counters"))
+    ok = cmd_replay_fetch_counters(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("ctx.get_resource_name"))
+    ok = cmd_ctx_get_resource_name(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("gui.load_capture"))
+    ok = cmd_gui_load_capture(params, result, errCode, errMsg);
   else
   {
     sendError(client, id, RDMCP_ERR_METHOD_NOT_FOUND, lit("unknown method: ") + method);
