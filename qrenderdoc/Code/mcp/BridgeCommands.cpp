@@ -22,6 +22,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include "Code/Interface/RemoteHost.h"
 #include "Code/QRDUtils.h"
 #include "AutomationBridge.h"
 #include "BridgeProtocol.h"
@@ -105,6 +106,23 @@ bool AutomationBridge::cmd_get_capture_status(const QJsonObject & /*params*/, QJ
   obj.insert(QStringLiteral("loading"), m_Ctx.IsCaptureLoading());
   obj.insert(QStringLiteral("local"), m_Ctx.IsCaptureLocal());
   obj.insert(QStringLiteral("temporary"), m_Ctx.IsCaptureTemporary());
+
+  // Remote replay context, independent of whether a capture is currently
+  // loaded. Lets the client tell apart "local replay" from "remote replay"
+  // and report which host is in use (e.g. an adb:SERIAL android device).
+  QJsonObject remote;
+  RemoteHost cur = m_Ctx.Replay().CurrentRemote();
+  const bool connected = cur.IsValid() && cur.IsConnected();
+  remote.insert(QStringLiteral("connected"), connected);
+  if(cur.IsValid())
+  {
+    remote.insert(QStringLiteral("hostname"), QString(cur.Hostname()));
+    remote.insert(QStringLiteral("name"), QString(cur.Name()));
+    remote.insert(QStringLiteral("serverRunning"), cur.IsServerRunning());
+    remote.insert(QStringLiteral("busy"), cur.IsBusy());
+    remote.insert(QStringLiteral("versionMismatch"), cur.IsVersionMismatch());
+  }
+  obj.insert(QStringLiteral("remote"), remote);
 
   if(m_Ctx.IsCaptureLoaded())
   {
