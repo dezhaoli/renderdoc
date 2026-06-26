@@ -242,6 +242,8 @@ void AutomationBridge::dispatch(QLocalSocket *client, const QJsonObject &req)
     ok = cmd_select_event(params, result, errCode, errMsg);
   else if(method == QStringLiteral("get_pipeline_state"))
     ok = cmd_get_pipeline_state(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_api_properties"))
+    ok = cmd_replay_get_api_properties(params, result, errCode, errMsg);
   else
   {
     sendError(client, id, RDMCP_ERR_METHOD_NOT_FOUND, lit("unknown method: ") + method);
@@ -288,4 +290,25 @@ void AutomationBridge::writeFrame(QLocalSocket *client, const QByteArray &payloa
   client->write(header);
   client->write(payload);
   client->flush();
+}
+
+bool AutomationBridge::replayInvoke(int &errCode, QString &errMsg,
+                                    std::function<void(IReplayController *)> cb)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  // BlockInvoke synchronously marshals the callback onto the replay thread and
+  // waits for it to return. Same pattern as qrenderdoc's own GUI code (e.g.
+  // TextureViewer.cpp:700). The UI thread is blocked for the duration; for
+  // expensive commands (large GetTextureData / GetBufferData) we accept a
+  // brief UI freeze, matching qrenderdoc's existing behaviour.
+  m_Ctx.Replay().BlockInvoke(
+      [cb = std::move(cb)](IReplayController *c) { cb(c); });
+
+  return true;
 }

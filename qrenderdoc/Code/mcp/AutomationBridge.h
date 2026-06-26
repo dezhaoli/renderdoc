@@ -26,12 +26,14 @@
 #include <QByteArray>
 #include <QHash>
 #include <QObject>
+#include <functional>
 #include "Code/Interface/QRDInterface.h"
 
 class QLocalServer;
 class QLocalSocket;
 class QJsonObject;
 class QJsonValue;
+struct IReplayController;
 
 class AutomationBridge : public QObject, public ICaptureViewer
 {
@@ -65,10 +67,18 @@ private:
   void sendError(QLocalSocket *client, const QJsonValue &id, int code, const QString &message);
   void writeFrame(QLocalSocket *client, const QByteArray &payload);
 
-  // Command handlers implemented in BridgeCommands.cpp. Each handler runs on
-  // the Qt UI thread, the same thread as CaptureContext, so reads against
-  // cached ctx state are safe. Replay-thread access is intentionally not used
-  // in v1 (no large data commands yet).
+  // Command handler signature. All handlers run on the Qt UI thread. Handlers
+  // that need replay-thread access use replayInvoke() below, which blocks the
+  // UI thread until the callback returns (same pattern as TextureViewer etc.).
+  typedef bool (AutomationBridge::*CommandHandler)(const QJsonObject &params, QJsonValue &result,
+                                                   int &errCode, QString &errMsg);
+
+  // Marshal a callback to the replay thread and block until it completes.
+  // Refuses to run when no capture is loaded and reports a NO_CAPTURE error.
+  // Returns true on success, false (with errCode/errMsg populated) otherwise.
+  bool replayInvoke(int &errCode, QString &errMsg, std::function<void(IReplayController *)> cb);
+
+  // v0.1 / v0.2 commands (UI-thread only).
   bool cmd_ping(const QJsonObject &params, QJsonValue &result, int &errCode, QString &errMsg);
   bool cmd_get_capabilities(const QJsonObject &params, QJsonValue &result, int &errCode,
                             QString &errMsg);
@@ -80,6 +90,12 @@ private:
                         QString &errMsg);
   bool cmd_get_pipeline_state(const QJsonObject &params, QJsonValue &result, int &errCode,
                               QString &errMsg);
+
+  // P0 verification command: round-trip a BlockInvoke to the replay thread
+  // and surface APIProperties. Equivalent to controller.GetAPIProperties()
+  // but exercised through the new threading scaffolding.
+  bool cmd_replay_get_api_properties(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                     QString &errMsg);
 
   ICaptureContext &m_Ctx;
   QLocalServer *m_Server = NULL;

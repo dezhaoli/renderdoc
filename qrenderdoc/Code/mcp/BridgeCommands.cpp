@@ -90,6 +90,7 @@ bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJso
   cmds.append(QStringLiteral("list_actions"));
   cmds.append(QStringLiteral("select_event"));
   cmds.append(QStringLiteral("get_pipeline_state"));
+  cmds.append(QStringLiteral("replay.get_api_properties"));
 
   QJsonObject obj;
   obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
@@ -220,6 +221,34 @@ bool AutomationBridge::cmd_get_pipeline_state(const QJsonObject & /*params*/, QJ
   stages.insert(QStringLiteral("pixel"), shaderSummary(pipe, ShaderStage::Pixel));
   stages.insert(QStringLiteral("compute"), shaderSummary(pipe, ShaderStage::Compute));
   obj.insert(QStringLiteral("shaders"), stages);
+
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_get_api_properties(const QJsonObject & /*params*/,
+                                                     QJsonValue &result, int &errCode,
+                                                     QString &errMsg)
+{
+  // P0 verification command: prove the BlockInvoke scaffolding works
+  // end-to-end. Equivalent to ctx.APIProps() (UI cache) but deliberately goes
+  // through the replay thread so the threading hop is exercised.
+  QJsonObject obj;
+
+  bool ok = replayInvoke(errCode, errMsg, [&obj](IReplayController *r) {
+    APIProperties p = r->GetAPIProperties();
+    obj.insert(QStringLiteral("pipelineType"), ToQStr(p.pipelineType));
+    obj.insert(QStringLiteral("localRenderer"), ToQStr(p.localRenderer));
+    obj.insert(QStringLiteral("vendor"), ToQStr(p.vendor));
+    obj.insert(QStringLiteral("remoteReplay"), p.remoteReplay);
+    obj.insert(QStringLiteral("degraded"), p.degraded);
+    obj.insert(QStringLiteral("shaderDebugging"), p.shaderDebugging);
+    obj.insert(QStringLiteral("pixelHistory"), p.pixelHistory);
+    obj.insert(QStringLiteral("rgpCapture"), p.rgpCapture);
+  });
+
+  if(!ok)
+    return false;
 
   result = obj;
   return true;

@@ -172,6 +172,7 @@ SOURCES += Code/qrenderdoc.cpp \
     Code/CaptureContext.cpp \
     Code/mcp/AutomationBridge.cpp \
     Code/mcp/BridgeCommands.cpp \
+    Code/mcp/BridgeJson.cpp \
     Code/ScintillaSyntax.cpp \
     Code/QRDUtils.cpp \
     Code/MiniQtHelper.cpp \
@@ -261,6 +262,7 @@ HEADERS += Code/CaptureContext.h \
     Code/qprocessinfo.h \
     Code/ReplayManager.h \
     Code/mcp/AutomationBridge.h \
+    Code/mcp/BridgeJson.h \
     Code/mcp/BridgeProtocol.h \
     Code/ScintillaSyntax.h \
     Code/QRDUtils.h \
