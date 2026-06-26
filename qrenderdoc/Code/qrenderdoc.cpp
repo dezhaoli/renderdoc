@@ -34,6 +34,8 @@
 #include "Code/CaptureContext.h"
 #include "Code/QRDUtils.h"
 #include "Code/Resources.h"
+#include "Code/mcp/AutomationBridge.h"
+#include "Code/mcp/BridgeProtocol.h"
 #include "Code/pyrenderdoc/PythonContext.h"
 #include "Windows/Dialogs/CrashDialog.h"
 #include "Windows/MainWindow.h"
@@ -723,6 +725,15 @@ int main(int argc, char *argv[])
 
       if(!pythonExited)
       {
+        // Optional MCP automation bridge. Created BEFORE ctx.Begin() so that
+        // any modal prompt that Begin() raises (e.g. the "Choose Remote Host"
+        // dialog for an Android capture replayed on Mac) doesn't block bridge
+        // startup. Stays disabled unless explicitly opted-in via the
+        // RENDERDOC_MCP_BRIDGE env var, so default builds are unaffected.
+        AutomationBridge *mcpBridge = NULL;
+        if(qEnvironmentVariableIntValue(RDMCP_BRIDGE_ENV) != 0)
+          mcpBridge = new AutomationBridge(ctx);
+
         ctx.Begin(filename, remoteHost, remoteIdent, temp, uiscriptFile);
 
         while(ctx.isRunning())
@@ -731,6 +742,8 @@ int main(int argc, char *argv[])
           QCoreApplication::sendPostedEvents();
           QCoreApplication::sendPostedEvents(NULL, QEvent::DeferredDelete);
         }
+
+        delete mcpBridge;
       }
 
       config.Save();

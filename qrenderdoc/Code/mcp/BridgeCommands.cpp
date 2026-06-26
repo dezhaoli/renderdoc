@@ -1,0 +1,208 @@
+/******************************************************************************
+ * The MIT License (MIT)
+ *
+ * Copyright (c) 2026 RenderDoc MCP Bridge contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ ******************************************************************************/
+
+// Command handlers for the MCP automation bridge. All handlers run on the Qt
+// UI thread and read CaptureContext-cached state directly (no BlockInvoke);
+// large data / replay-thread work is deferred to a later milestone.
+
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonValue>
+#include "Code/QRDUtils.h"
+#include "AutomationBridge.h"
+#include "BridgeProtocol.h"
+
+namespace
+{
+// Walk the action tree depth-first and emit a flat list of {eventId, name,
+// depth, drawIndex, hasChildren}. Names come from ActionDescription::GetName
+// which falls back to the structured-data chunk name when there's no custom
+// label.
+void flattenActions(const rdcarray<ActionDescription> &actions, const SDFile &sdfile, int depth,
+                    QJsonArray &out)
+{
+  for(const ActionDescription &a : actions)
+  {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("eventId"), (qint64)a.eventId);
+    // rdcstr → QString via its implicit operator QString(); ToQStr would
+    // require a StringConverter<rdcstr> specialization that isn't linked in.
+    obj.insert(QStringLiteral("name"), QString(a.GetName(sdfile)));
+    obj.insert(QStringLiteral("depth"), depth);
+    obj.insert(QStringLiteral("drawIndex"), (qint64)a.drawIndex);
+    obj.insert(QStringLiteral("flags"), (qint64)(uint32_t)a.flags);
+    obj.insert(QStringLiteral("hasChildren"), !a.children.empty());
+    out.append(obj);
+
+    if(!a.children.empty())
+      flattenActions(a.children, sdfile, depth + 1, out);
+  }
+}
+
+// Best-effort summary of one shader stage: bound shader resource and entry
+// point. Returns an empty object when nothing is bound at that stage.
+QJsonObject shaderSummary(const PipeState &pipe, ShaderStage stage)
+{
+  ResourceId sid = pipe.GetShader(stage);
+  if(sid == ResourceId())
+    return QJsonObject();
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("resourceId"), ToQStr(sid));
+  obj.insert(QStringLiteral("entryPoint"), QString(pipe.GetShaderEntryPoint(stage)));
+  return obj;
+}
+}    // namespace
+
+bool AutomationBridge::cmd_ping(const QJsonObject & /*params*/, QJsonValue &result,
+                                int & /*errCode*/, QString & /*errMsg*/)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("pong"), true);
+  obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
+  obj.insert(QStringLiteral("pid"), (qint64)QCoreApplication::applicationPid());
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJsonValue &result,
+                                            int & /*errCode*/, QString & /*errMsg*/)
+{
+  QJsonArray cmds;
+  cmds.append(QStringLiteral("ping"));
+  cmds.append(QStringLiteral("get_capabilities"));
+  cmds.append(QStringLiteral("get_capture_status"));
+  cmds.append(QStringLiteral("list_actions"));
+  cmds.append(QStringLiteral("select_event"));
+  cmds.append(QStringLiteral("get_pipeline_state"));
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
+  obj.insert(QStringLiteral("commands"), cmds);
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_get_capture_status(const QJsonObject & /*params*/, QJsonValue &result,
+                                              int & /*errCode*/, QString & /*errMsg*/)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("loaded"), m_Ctx.IsCaptureLoaded());
+  obj.insert(QStringLiteral("loading"), m_Ctx.IsCaptureLoading());
+  obj.insert(QStringLiteral("local"), m_Ctx.IsCaptureLocal());
+  obj.insert(QStringLiteral("temporary"), m_Ctx.IsCaptureTemporary());
+
+  if(m_Ctx.IsCaptureLoaded())
+  {
+    obj.insert(QStringLiteral("file"), QString(m_Ctx.GetCaptureFilename()));
+    obj.insert(QStringLiteral("eventId"), (qint64)m_Ctx.CurEvent());
+    obj.insert(QStringLiteral("selectedEventId"), (qint64)m_Ctx.CurSelectedEvent());
+
+    const APIProperties &api = m_Ctx.APIProps();
+    obj.insert(QStringLiteral("api"), ToQStr(api.pipelineType));
+    obj.insert(QStringLiteral("localRenderer"), ToQStr(api.localRenderer));
+
+    const FrameDescription &fi = m_Ctx.FrameInfo();
+    obj.insert(QStringLiteral("frameNumber"), (qint64)fi.frameNumber);
+  }
+
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_list_actions(const QJsonObject & /*params*/, QJsonValue &result,
+                                        int &errCode, QString &errMsg)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  QJsonArray arr;
+  flattenActions(m_Ctx.CurRootActions(), m_Ctx.GetStructuredFile(), 0, arr);
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("actions"), arr);
+  obj.insert(QStringLiteral("count"), arr.size());
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_select_event(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                        QString &errMsg)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  if(!params.contains(QStringLiteral("event_id")))
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("missing 'event_id'");
+    return false;
+  }
+
+  uint32_t eid = (uint32_t)params.value(QStringLiteral("event_id")).toVariant().toLongLong();
+
+  // We're already on the UI thread (Qt event loop dispatched onClientReadyRead
+  // here), so SetEventID can be called directly. force=true to also propagate
+  // when the requested event matches the current one.
+  m_Ctx.SetEventID({}, eid, eid, true);
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("ok"), true);
+  obj.insert(QStringLiteral("eventId"), (qint64)m_Ctx.CurEvent());
+  obj.insert(QStringLiteral("selectedEventId"), (qint64)m_Ctx.CurSelectedEvent());
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_get_pipeline_state(const QJsonObject & /*params*/, QJsonValue &result,
+                                              int &errCode, QString &errMsg)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  const PipeState &pipe = m_Ctx.CurPipelineState();
+  const APIProperties &api = m_Ctx.APIProps();
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("api"), ToQStr(api.pipelineType));
+  obj.insert(QStringLiteral("eventId"), (qint64)m_Ctx.CurEvent());
+  obj.insert(QStringLiteral("pipelineObject"), ToQStr(pipe.GetGraphicsPipelineObject()));
+
+  QJsonObject stages;
+  stages.insert(QStringLiteral("vertex"), shaderSummary(pipe, ShaderStage::Vertex));
+  stages.insert(QStringLiteral("hull"), shaderSummary(pipe, ShaderStage::Hull));
+  stages.insert(QStringLiteral("domain"), shaderSummary(pipe, ShaderStage::Domain));
+  stages.insert(QStringLiteral("geometry"), shaderSummary(pipe, ShaderStage::Geometry));
+  stages.insert(QStringLiteral("pixel"), shaderSummary(pipe, ShaderStage::Pixel));
+  stages.insert(QStringLiteral("compute"), shaderSummary(pipe, ShaderStage::Compute));
+  obj.insert(QStringLiteral("shaders"), stages);
+
+  result = obj;
+  return true;
+}

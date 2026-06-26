@@ -1,0 +1,90 @@
+/******************************************************************************
+ * The MIT License (MIT)
+ *
+ * Copyright (c) 2026 RenderDoc MCP Bridge contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ ******************************************************************************/
+
+// Native automation bridge: exposes a JSON-RPC control channel over a local
+// socket (QLocalServer) so an out-of-process MCP server can drive qrenderdoc.
+// Designed to be low-invasive: the bridge owns one QLocalServer, registers as
+// an ICaptureViewer on the existing CaptureContext, and never touches replay
+// state directly. It is created from main() only when RENDERDOC_MCP_BRIDGE is
+// set, so default builds are unaffected.
+
+#pragma once
+
+#include <QByteArray>
+#include <QHash>
+#include <QObject>
+#include "Code/Interface/QRDInterface.h"
+
+class QLocalServer;
+class QLocalSocket;
+class QJsonObject;
+class QJsonValue;
+
+class AutomationBridge : public QObject, public ICaptureViewer
+{
+  Q_OBJECT
+public:
+  explicit AutomationBridge(ICaptureContext &ctx, QObject *parent = NULL);
+  ~AutomationBridge() override;
+
+  // ICaptureViewer: invoked on UI thread by CaptureContext. We just cache
+  // status; the actual reads happen on demand inside command handlers.
+  void OnCaptureLoaded() override;
+  void OnCaptureClosed() override;
+  void OnSelectedEventChanged(uint32_t eventId) override;
+  void OnEventChanged(uint32_t eventId) override;
+
+  // Resolved server name, useful for logging / tests.
+  QString serverName() const { return m_ServerName; }
+
+private slots:
+  void onNewConnection();
+  void onClientReadyRead();
+  void onClientDisconnected();
+
+private:
+  bool startServer();
+  void stopServer();
+
+  void drainClient(QLocalSocket *client);
+  void dispatch(QLocalSocket *client, const QJsonObject &req);
+  void sendResult(QLocalSocket *client, const QJsonValue &id, const QJsonValue &result);
+  void sendError(QLocalSocket *client, const QJsonValue &id, int code, const QString &message);
+  void writeFrame(QLocalSocket *client, const QByteArray &payload);
+
+  // Command handlers implemented in BridgeCommands.cpp. Each handler runs on
+  // the Qt UI thread, the same thread as CaptureContext, so reads against
+  // cached ctx state are safe. Replay-thread access is intentionally not used
+  // in v1 (no large data commands yet).
+  bool cmd_ping(const QJsonObject &params, QJsonValue &result, int &errCode, QString &errMsg);
+  bool cmd_get_capabilities(const QJsonObject &params, QJsonValue &result, int &errCode,
+                            QString &errMsg);
+  bool cmd_get_capture_status(const QJsonObject &params, QJsonValue &result, int &errCode,
+                              QString &errMsg);
+  bool cmd_list_actions(const QJsonObject &params, QJsonValue &result, int &errCode,
+                        QString &errMsg);
+  bool cmd_select_event(const QJsonObject &params, QJsonValue &result, int &errCode,
+                        QString &errMsg);
+  bool cmd_get_pipeline_state(const QJsonObject &params, QJsonValue &result, int &errCode,
+                              QString &errMsg);
+
+  ICaptureContext &m_Ctx;
+  QLocalServer *m_Server = NULL;
+  QString m_ServerName;
+
+  // Per-client receive buffer for the LSP-style "Content-Length" framing.
+  QHash<QLocalSocket *, QByteArray> m_RxBuffers;
+};
