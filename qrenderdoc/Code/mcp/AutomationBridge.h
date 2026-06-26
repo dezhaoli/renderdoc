@@ -97,6 +97,15 @@ private:
   bool cmd_replay_get_api_properties(const QJsonObject &params, QJsonValue &result, int &errCode,
                                      QString &errMsg);
 
+  // P1: atomic-RPC commands that mirror IReplayController one-to-one. The
+  // Python MCP layer composes them into the higher-level tools.
+  bool cmd_replay_get_root_actions(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                   QString &errMsg);
+  bool cmd_replay_set_frame_event(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                  QString &errMsg);
+  bool cmd_ctx_get_action(const QJsonObject &params, QJsonValue &result, int &errCode,
+                          QString &errMsg);
+
   ICaptureContext &m_Ctx;
   QLocalServer *m_Server = NULL;
   QString m_ServerName;

@@ -244,6 +244,12 @@ void AutomationBridge::dispatch(QLocalSocket *client, const QJsonObject &req)
     ok = cmd_get_pipeline_state(params, result, errCode, errMsg);
   else if(method == QStringLiteral("replay.get_api_properties"))
     ok = cmd_replay_get_api_properties(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_root_actions"))
+    ok = cmd_replay_get_root_actions(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.set_frame_event"))
+    ok = cmd_replay_set_frame_event(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("ctx.get_action"))
+    ok = cmd_ctx_get_action(params, result, errCode, errMsg);
   else
   {
     sendError(client, id, RDMCP_ERR_METHOD_NOT_FOUND, lit("unknown method: ") + method);

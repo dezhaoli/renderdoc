@@ -25,6 +25,7 @@
 #include "Code/Interface/RemoteHost.h"
 #include "Code/QRDUtils.h"
 #include "AutomationBridge.h"
+#include "BridgeJson.h"
 #include "BridgeProtocol.h"
 
 namespace
@@ -91,6 +92,9 @@ bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJso
   cmds.append(QStringLiteral("select_event"));
   cmds.append(QStringLiteral("get_pipeline_state"));
   cmds.append(QStringLiteral("replay.get_api_properties"));
+  cmds.append(QStringLiteral("replay.get_root_actions"));
+  cmds.append(QStringLiteral("replay.set_frame_event"));
+  cmds.append(QStringLiteral("ctx.get_action"));
 
   QJsonObject obj;
   obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
@@ -251,5 +255,182 @@ bool AutomationBridge::cmd_replay_get_api_properties(const QJsonObject & /*param
     return false;
 
   result = obj;
+  return true;
+}
+
+namespace
+{
+// Stringify ActionFlags as a list of set-bit names. Mirrors the existing
+// RenderDocMCP Python Serializers.serialize_flags so downstream code doesn't
+// need to change behaviour.
+QJsonArray actionFlagsToArray(ActionFlags f)
+{
+  QJsonArray arr;
+  struct Entry
+  {
+    ActionFlags bit;
+    const char *name;
+  };
+  static const Entry kEntries[] = {
+      {ActionFlags::Clear, "Clear"},
+      {ActionFlags::Drawcall, "Drawcall"},
+      {ActionFlags::Dispatch, "Dispatch"},
+      {ActionFlags::MeshDispatch, "MeshDispatch"},
+      {ActionFlags::CmdList, "CmdList"},
+      {ActionFlags::SetMarker, "SetMarker"},
+      {ActionFlags::PushMarker, "PushMarker"},
+      {ActionFlags::PopMarker, "PopMarker"},
+      {ActionFlags::Present, "Present"},
+      {ActionFlags::MultiAction, "MultiAction"},
+      {ActionFlags::Copy, "Copy"},
+      {ActionFlags::Resolve, "Resolve"},
+      {ActionFlags::GenMips, "GenMips"},
+      {ActionFlags::PassBoundary, "PassBoundary"},
+      {ActionFlags::DispatchRay, "DispatchRay"},
+      {ActionFlags::BuildAccStruct, "BuildAccStruct"},
+      {ActionFlags::Indexed, "Indexed"},
+      {ActionFlags::Instanced, "Instanced"},
+      {ActionFlags::Auto, "Auto"},
+      {ActionFlags::Indirect, "Indirect"},
+      {ActionFlags::ClearColor, "ClearColor"},
+      {ActionFlags::ClearDepthStencil, "ClearDepthStencil"},
+      {ActionFlags::BeginPass, "BeginPass"},
+      {ActionFlags::EndPass, "EndPass"},
+      {ActionFlags::CommandBufferBoundary, "CommandBufferBoundary"},
+  };
+  for(const Entry &e : kEntries)
+  {
+    if(bool(f & e.bit))
+      arr.append(QString::fromUtf8(e.name));
+  }
+  return arr;
+}
+
+// Common action serialiser. Used by replay.get_root_actions (recursive) and
+// ctx.get_action (single, no children expansion needed unless requested).
+QJsonObject serializeAction(const ActionDescription &a, const SDFile &sdfile, bool recurse)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("eventId"), (qint64)a.eventId);
+  obj.insert(QStringLiteral("actionId"), (qint64)a.actionId);
+  obj.insert(QStringLiteral("name"), QString(a.GetName(sdfile)));
+  obj.insert(QStringLiteral("flags"), actionFlagsToArray(a.flags));
+  obj.insert(QStringLiteral("numIndices"), (qint64)a.numIndices);
+  obj.insert(QStringLiteral("numInstances"), (qint64)a.numInstances);
+  obj.insert(QStringLiteral("baseVertex"), (qint64)a.baseVertex);
+  obj.insert(QStringLiteral("vertexOffset"), (qint64)a.vertexOffset);
+  obj.insert(QStringLiteral("indexOffset"), (qint64)a.indexOffset);
+  obj.insert(QStringLiteral("instanceOffset"), (qint64)a.instanceOffset);
+  obj.insert(QStringLiteral("drawIndex"), (qint64)a.drawIndex);
+
+  // Outputs - only emit non-null entries to keep payloads small for the
+  // typical case (most actions only write to RT0).
+  QJsonArray outputs;
+  for(int i = 0; i < (int)a.outputs.count(); i++)
+  {
+    if(a.outputs[i] != ResourceId())
+    {
+      QJsonObject o;
+      o.insert(QStringLiteral("index"), i);
+      o.insert(QStringLiteral("resourceId"), mcp::jsonResourceId(a.outputs[i]));
+      outputs.append(o);
+    }
+  }
+  obj.insert(QStringLiteral("outputs"), outputs);
+
+  if(a.depthOut != ResourceId())
+    obj.insert(QStringLiteral("depthOut"), mcp::jsonResourceId(a.depthOut));
+
+  if(recurse && !a.children.empty())
+  {
+    QJsonArray children;
+    for(const ActionDescription &c : a.children)
+      children.append(serializeAction(c, sdfile, true));
+    obj.insert(QStringLiteral("children"), children);
+  }
+  else
+  {
+    // Always emit hasChildren so clients can decide whether to recurse via
+    // ctx.get_action(eid) later.
+    obj.insert(QStringLiteral("hasChildren"), !a.children.empty());
+  }
+
+  return obj;
+}
+}    // namespace
+
+bool AutomationBridge::cmd_replay_get_root_actions(const QJsonObject & /*params*/,
+                                                   QJsonValue &result, int &errCode,
+                                                   QString &errMsg)
+{
+  // Returns the full root action tree. Filtering / flattening is left to the
+  // Python MCP layer (mirrors RenderDocMCP Serializers.serialize_actions).
+  QJsonArray arr;
+
+  bool ok = replayInvoke(errCode, errMsg, [&arr, this](IReplayController *r) {
+    const rdcarray<ActionDescription> &roots = r->GetRootActions();
+    const SDFile &sdfile = m_Ctx.GetStructuredFile();
+    for(const ActionDescription &a : roots)
+      arr.append(serializeAction(a, sdfile, true));
+  });
+
+  if(!ok)
+    return false;
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("actions"), arr);
+  obj.insert(QStringLiteral("count"), arr.size());
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_set_frame_event(const QJsonObject &params, QJsonValue &result,
+                                                  int &errCode, QString &errMsg)
+{
+  qint64 eid = 0;
+  if(!mcp::requireInt(params, QStringLiteral("event_id"), eid, errCode, errMsg))
+    return false;
+
+  // 'force' defaults to false to match IReplayController::SetFrameEvent's
+  // common GUI usage (force=true is for cases like re-loading a capture).
+  bool force = params.value(QStringLiteral("force")).toBool(false);
+
+  bool ok = replayInvoke(errCode, errMsg, [eid, force](IReplayController *r) {
+    r->SetFrameEvent((uint32_t)eid, force);
+  });
+  if(!ok)
+    return false;
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("ok"), true);
+  obj.insert(QStringLiteral("eventId"), eid);
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_ctx_get_action(const QJsonObject &params, QJsonValue &result,
+                                          int &errCode, QString &errMsg)
+{
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  qint64 eid = 0;
+  if(!mcp::requireInt(params, QStringLiteral("event_id"), eid, errCode, errMsg))
+    return false;
+
+  // ctx.GetAction is a UI-thread synchronous lookup, no replay invoke needed.
+  const ActionDescription *a = m_Ctx.GetAction((uint32_t)eid);
+  if(!a)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = QStringLiteral("no action at event_id=%1").arg(eid);
+    return false;
+  }
+
+  result = serializeAction(*a, m_Ctx.GetStructuredFile(), false);
   return true;
 }
