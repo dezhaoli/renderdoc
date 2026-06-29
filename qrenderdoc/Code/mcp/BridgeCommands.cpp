@@ -22,6 +22,8 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QSet>
+#include <QVector>
 #include "Code/Interface/RemoteHost.h"
 #include "Code/QRDUtils.h"
 #include "AutomationBridge.h"
@@ -107,6 +109,7 @@ bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJso
   cmds.append(QStringLiteral("replay.fetch_counters"));
   cmds.append(QStringLiteral("ctx.get_resource_name"));
   cmds.append(QStringLiteral("gui.load_capture"));
+  cmds.append(QStringLiteral("replay.scan_draws"));
 
   QJsonObject obj;
   obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
@@ -1277,6 +1280,264 @@ bool AutomationBridge::cmd_gui_load_capture(const QJsonObject &params, QJsonValu
   obj.insert(QStringLiteral("ok"), true);
   obj.insert(QStringLiteral("path"), path);
   obj.insert(QStringLiteral("hint"), QStringLiteral("loading is asynchronous; poll get_capture_status"));
+  result = obj;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// P5: batched draw scan.
+//
+// One BlockInvoke for all event ids in `event_ids[]`, runs SetFrameEvent +
+// pipeline introspection per draw inside the replay thread. Replaces the
+// O(N) round-trip pattern in Python find_draws_by_* (each round-trip costs
+// ~600ms on a remote-replay setup, vs ~5ms in-process).
+//
+// `probe` selector:
+//   { kind: "resource_id",   value:  "ResourceId::<n>" | <n> }
+//   { kind: "resource_name", needle: "<substr>", case_insensitive?: bool }
+//   { kind: "shader_name",   needle: "<substr>", stages?: ["pixel", ...] }
+//
+// For resource_name we resolve the candidate ResourceId set on the UI thread
+// once (walking m_Ctx.GetResources()), so the replay-thread lambda only
+// compares numeric ids.
+
+namespace
+{
+// Extract the trailing numeric id from "ResourceId::<n>". Mirrors
+// mcp::resourceIdMatchesNumber but returns the value so we can stick ids
+// into a set.
+quint64 resourceIdToNumber(ResourceId id)
+{
+  QString s = ToQStr(id);
+  int sep = s.lastIndexOf(QStringLiteral("::"));
+  QString numPart = (sep >= 0) ? s.mid(sep + 2) : s;
+  bool ok = false;
+  return numPart.toULongLong(&ok);
+}
+
+// Check a probed pipeline at the current event and append a match record
+// into `matches` if anything binds. Only the first reason per draw is kept.
+// All ShaderStage lookups go through the cached PipeState the bridge owns
+// (m_Ctx.CurPipelineState()), which is what the GUI itself uses.
+struct ScanProbe
+{
+  enum Kind
+  {
+    ByResourceId,
+    ByResourceName,
+  };
+  Kind kind;
+  // For ByResourceId / ByResourceName: target numeric resource id set.
+  // ByResourceName pre-resolves all resources whose name contains needle.
+  QSet<quint64> targetIds;
+  // Stages filter (empty == all common stages).
+  QVector<ShaderStage> stages;
+};
+}    // namespace
+
+bool AutomationBridge::cmd_replay_scan_draws(const QJsonObject &params, QJsonValue &result,
+                                             int &errCode, QString &errMsg)
+{
+  if(!params.contains(QStringLiteral("event_ids")) ||
+     !params.value(QStringLiteral("event_ids")).isArray())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("missing required parameter 'event_ids' (array)");
+    return false;
+  }
+  if(!params.contains(QStringLiteral("probe")) ||
+     !params.value(QStringLiteral("probe")).isObject())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("missing required parameter 'probe' (object)");
+    return false;
+  }
+
+  QJsonArray eidsJson = params.value(QStringLiteral("event_ids")).toArray();
+  std::vector<uint32_t> eids;
+  eids.reserve((size_t)eidsJson.size());
+  for(const QJsonValue &v : eidsJson)
+    eids.push_back((uint32_t)v.toVariant().toLongLong());
+
+  QJsonObject probeObj = params.value(QStringLiteral("probe")).toObject();
+  QString kindStr = probeObj.value(QStringLiteral("kind")).toString();
+
+  ScanProbe probe;
+  // default stage list (common in Python find_draws_by_*)
+  const ShaderStage kAllStages[] = {ShaderStage::Vertex,   ShaderStage::Hull,
+                                    ShaderStage::Domain,   ShaderStage::Geometry,
+                                    ShaderStage::Pixel,    ShaderStage::Compute};
+
+  // stages filter (optional)
+  if(probeObj.contains(QStringLiteral("stages")) &&
+     probeObj.value(QStringLiteral("stages")).isArray())
+  {
+    for(const QJsonValue &v : probeObj.value(QStringLiteral("stages")).toArray())
+    {
+      bool ok = false;
+      ShaderStage st = parseStage(v.toString(), ok);
+      if(ok) probe.stages.append(st);
+    }
+  }
+  if(probe.stages.isEmpty())
+  {
+    for(ShaderStage st : kAllStages)
+      probe.stages.append(st);
+  }
+
+  if(kindStr == lit("resource_id"))
+  {
+    probe.kind = ScanProbe::ByResourceId;
+    quint64 wanted = 0;
+    if(!mcp::parseResourceIdNumber(probeObj.value(QStringLiteral("value")), wanted, errCode,
+                                   errMsg))
+      return false;
+    probe.targetIds.insert(wanted);
+  }
+  else if(kindStr == lit("resource_name"))
+  {
+    probe.kind = ScanProbe::ByResourceName;
+    QString needle = probeObj.value(QStringLiteral("needle")).toString();
+    if(needle.isEmpty())
+    {
+      errCode = RDMCP_ERR_INVALID_PARAMS;
+      errMsg = lit("'needle' is required for resource_name probe");
+      return false;
+    }
+    bool ci = probeObj.value(QStringLiteral("case_insensitive")).toBool(true);
+    QString needleCmp = ci ? needle.toLower() : needle;
+    // Resolve candidate set on the UI thread (m_Ctx is not safe to query
+    // from the replay thread).
+    const rdcarray<ResourceDescription> &resList = m_Ctx.GetResources();
+    for(const ResourceDescription &rd : resList)
+    {
+      QString nm = QString(m_Ctx.GetResourceName(rd.resourceId));
+      QString nmCmp = ci ? nm.toLower() : nm;
+      if(nmCmp.contains(needleCmp))
+        probe.targetIds.insert(resourceIdToNumber(rd.resourceId));
+    }
+    if(probe.targetIds.isEmpty())
+    {
+      QJsonObject obj;
+      obj.insert(QStringLiteral("matches"), QJsonArray());
+      obj.insert(QStringLiteral("scanned"), 0);
+      obj.insert(QStringLiteral("note"), lit("no resource matched needle"));
+      result = obj;
+      return true;
+    }
+  }
+  else
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid probe.kind: ") + kindStr +
+             lit(" (expected resource_id|resource_name; shader_name was removed");
+    errMsg += lit(" - it gains only ~1.14x in remote replay since SetFrameEvent dominates over RPC)");
+    return false;
+  }
+
+  QJsonArray matches;
+  uint32_t scanned = 0;
+
+  bool ok = replayInvoke(errCode, errMsg, [&, this](IReplayController *r) {
+    const char *kStageNames[] = {"vertex", "hull",  "domain",
+                                 "geometry", "pixel", "compute"};
+    auto stageName = [&](ShaderStage st) -> const char * {
+      switch(st)
+      {
+        case ShaderStage::Vertex: return kStageNames[0];
+        case ShaderStage::Hull: return kStageNames[1];
+        case ShaderStage::Domain: return kStageNames[2];
+        case ShaderStage::Geometry: return kStageNames[3];
+        case ShaderStage::Pixel: return kStageNames[4];
+        case ShaderStage::Compute: return kStageNames[5];
+        default: return "unknown";
+      }
+    };
+
+    for(uint32_t eid : eids)
+    {
+      r->SetFrameEvent(eid, true);
+      scanned++;
+      const PipeState &pipe = m_Ctx.CurPipelineState();
+      QString reason;
+
+      // Both ByResourceId and ByResourceName end up matching against a numeric
+      // resource id set; the only difference is how `targetIds` was populated.
+      // shaders
+      for(ShaderStage st : probe.stages)
+      {
+        ResourceId sid = pipe.GetShader(st);
+        if(sid != ResourceId() &&
+           probe.targetIds.contains(resourceIdToNumber(sid)))
+        {
+          reason = QStringLiteral("%1 shader").arg(QString::fromLatin1(stageName(st)));
+          break;
+        }
+      }
+      // render targets
+      if(reason.isEmpty())
+      {
+        rdcarray<Descriptor> outs = pipe.GetOutputTargets();
+        for(int i = 0; i < outs.count(); i++)
+        {
+          if(outs[i].resource != ResourceId() &&
+             probe.targetIds.contains(resourceIdToNumber(outs[i].resource)))
+          {
+            reason = QStringLiteral("RenderTarget[%1]").arg(i);
+            break;
+          }
+        }
+      }
+      // depth target
+      if(reason.isEmpty())
+      {
+        Descriptor depth = pipe.GetDepthTarget();
+        if(depth.resource != ResourceId() &&
+           probe.targetIds.contains(resourceIdToNumber(depth.resource)))
+          reason = lit("DepthTarget");
+      }
+      // SRV / UAV across stages
+      if(reason.isEmpty())
+      {
+        for(ShaderStage st : probe.stages)
+        {
+          for(const UsedDescriptor &u : pipe.GetReadOnlyResources(st, false))
+          {
+            if(u.descriptor.resource != ResourceId() &&
+               probe.targetIds.contains(resourceIdToNumber(u.descriptor.resource)))
+            {
+              reason = QStringLiteral("%1 SRV").arg(QString::fromLatin1(stageName(st)));
+              break;
+            }
+          }
+          if(!reason.isEmpty()) break;
+          for(const UsedDescriptor &u : pipe.GetReadWriteResources(st, false))
+          {
+            if(u.descriptor.resource != ResourceId() &&
+               probe.targetIds.contains(resourceIdToNumber(u.descriptor.resource)))
+            {
+              reason = QStringLiteral("%1 UAV").arg(QString::fromLatin1(stageName(st)));
+              break;
+            }
+          }
+          if(!reason.isEmpty()) break;
+        }
+      }
+
+      if(!reason.isEmpty())
+      {
+        QJsonObject m;
+        m.insert(QStringLiteral("event_id"), (qint64)eid);
+        m.insert(QStringLiteral("reason"), reason);
+        matches.append(m);
+      }
+    }
+  });
+  if(!ok) return false;
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("matches"), matches);
+  obj.insert(QStringLiteral("scanned"), (qint64)scanned);
   result = obj;
   return true;
 }

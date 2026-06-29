@@ -136,6 +136,10 @@ private:
   bool cmd_gui_load_capture(const QJsonObject &params, QJsonValue &result, int &errCode,
                             QString &errMsg);
 
+  // P5: batched scan to avoid N round-trips for find_draws_by_*.
+  bool cmd_replay_scan_draws(const QJsonObject &params, QJsonValue &result, int &errCode,
+                             QString &errMsg);
+
   ICaptureContext &m_Ctx;
   QLocalServer *m_Server = NULL;
   QString m_ServerName;

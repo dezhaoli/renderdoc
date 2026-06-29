@@ -375,12 +375,37 @@ def _get_draw_actions() -> list[dict]:
     return out
 
 
+def _scan_draws(probe: dict, draws: list[dict]) -> dict:
+    """One-shot batched draw scan. Sends all event ids in a single
+    `replay.scan_draws` RPC so the replay thread loops without UI hops."""
+    eids = [a.get("eventId") for a in draws]
+    by_eid = {a.get("eventId"): a for a in draws}
+    res = bridge.call("replay.scan_draws", {"event_ids": eids, "probe": probe})
+    matches = []
+    for m in res.get("matches", []):
+        eid = m.get("event_id")
+        a = by_eid.get(eid, {})
+        matches.append({
+            "event_id": eid,
+            "name": a.get("name"),
+            "match_reason": m.get("reason"),
+        })
+    return {"matches": matches, "scanned_draws": res.get("scanned", len(eids)),
+            "total_matches": len(matches)}
+
+
 @mcp.tool
 def find_draws_by_shader(
     shader_name: str,
     stage: Literal["vertex", "hull", "domain", "geometry", "pixel", "compute"] | None = None,
 ) -> dict:
-    """Find draw calls whose bound shader entry-point or debug name contains `shader_name`."""
+    """Find draw calls whose bound shader entry-point contains `shader_name`.
+
+    Not batched: each draw already costs 1 SetFrameEvent which dominates over
+    the RPC overhead on remote replay (~80ms seek vs ~5ms RPC). Measured 1.14x
+    delta on a 236-draw capture wasn't worth a dedicated C++ probe — see
+    wiki/mcp-integration-plan.md "P5: scan_draws" section.
+    """
     stages = [stage] if stage else _SHADER_STAGES
     draws = _get_draw_actions()
     matches: list[dict] = []
@@ -399,135 +424,23 @@ def find_draws_by_shader(
                 matches.append({"event_id": eid, "name": a.get("name"),
                                 "match_reason": f"{s} entry_point: '{ep}'"})
                 break
-            # also try the resource debug name
-            try:
-                rid = stage_info.get("resourceId", "")
-                nm = bridge.call("ctx.get_resource_name", {"resource_id": rid}).get("name", "")
-                if nm and needle in nm.lower():
-                    matches.append({"event_id": eid, "name": a.get("name"),
-                                    "match_reason": f"{s} name: '{nm}'"})
-                    break
-            except BridgeError:
-                pass
     return {"matches": matches, "scanned_draws": len(draws), "total_matches": len(matches)}
 
 
 @mcp.tool
 def find_draws_by_texture(texture_name: str) -> dict:
-    """Find draw calls that bind a texture whose debug name contains `texture_name`."""
+    """Find draw calls that bind any resource whose debug name contains `texture_name`."""
     draws = _get_draw_actions()
-    matches: list[dict] = []
-    needle = texture_name.lower()
-
-    for a in draws:
-        eid = a.get("eventId")
-        matched = False
-        for s in _SHADER_STAGES:
-            try:
-                desc = bridge.call("replay.get_used_descriptors",
-                                   {"event_id": eid, "stage": s, "category": "all"})
-            except BridgeError:
-                continue
-            for kind in ("readOnly", "readWrite"):
-                for d in desc.get(kind, []):
-                    rid = (d.get("descriptor") or {}).get("resource")
-                    if not rid:
-                        continue
-                    try:
-                        nm = bridge.call("ctx.get_resource_name", {"resource_id": rid}).get("name", "")
-                    except BridgeError:
-                        nm = ""
-                    if nm and needle in nm.lower():
-                        matches.append({"event_id": eid, "name": a.get("name"),
-                                        "match_reason": f"{s} {kind}: '{nm}'"})
-                        matched = True
-                        break
-                if matched:
-                    break
-            if matched:
-                break
-        if matched:
-            continue
-
-        # render targets
-        summary = bridge.call("replay.get_pipeline_summary", {"event_id": eid})
-        for rt in summary.get("renderTargets", []):
-            rid = rt.get("resourceId")
-            try:
-                nm = bridge.call("ctx.get_resource_name", {"resource_id": rid}).get("name", "")
-            except BridgeError:
-                nm = ""
-            if nm and needle in nm.lower():
-                matches.append({"event_id": eid, "name": a.get("name"),
-                                "match_reason": f"RenderTarget[{rt.get('index')}]: '{nm}'"})
-                break
-
-    return {"matches": matches, "scanned_draws": len(draws), "total_matches": len(matches)}
+    probe = {"kind": "resource_name", "needle": texture_name, "case_insensitive": True}
+    return _scan_draws(probe, draws)
 
 
 @mcp.tool
 def find_draws_by_resource(resource_id: str) -> dict:
     """Find draw calls that reference an exact resource id (e.g. 'ResourceId::12345')."""
-    target_num = _extract_numeric_id(resource_id)
     draws = _get_draw_actions()
-    matches: list[dict] = []
-
-    for a in draws:
-        eid = a.get("eventId")
-        reason = None
-        summary = bridge.call("replay.get_pipeline_summary", {"event_id": eid})
-        # shaders
-        for s, info in (summary.get("shaders") or {}).items():
-            try:
-                if _extract_numeric_id(info.get("resourceId", "")) == target_num:
-                    reason = f"{s} shader"
-                    break
-            except ValueError:
-                pass
-        # render targets
-        if not reason:
-            for rt in summary.get("renderTargets", []):
-                if _extract_numeric_id(rt.get("resourceId", "")) == target_num:
-                    reason = f"RenderTarget[{rt.get('index')}]"
-                    break
-        # depth target
-        if not reason:
-            dt = summary.get("depthTarget")
-            if dt:
-                try:
-                    if _extract_numeric_id(dt.get("resource", "")) == target_num:
-                        reason = "DepthTarget"
-                except ValueError:
-                    pass
-        # SRV/UAV
-        if not reason:
-            for s in _SHADER_STAGES:
-                try:
-                    desc = bridge.call("replay.get_used_descriptors",
-                                       {"event_id": eid, "stage": s, "category": "all"})
-                except BridgeError:
-                    continue
-                done = False
-                for kind, label in (("readOnly", "SRV"), ("readWrite", "UAV")):
-                    for d in desc.get(kind, []):
-                        rid = (d.get("descriptor") or {}).get("resource")
-                        if not rid:
-                            continue
-                        try:
-                            if _extract_numeric_id(rid) == target_num:
-                                reason = f"{s} {label} slot {d.get('index')}"
-                                done = True
-                                break
-                        except ValueError:
-                            pass
-                    if done:
-                        break
-                if done:
-                    break
-        if reason:
-            matches.append({"event_id": eid, "name": a.get("name"), "match_reason": reason})
-
-    return {"matches": matches, "scanned_draws": len(draws), "total_matches": len(matches)}
+    probe = {"kind": "resource_id", "value": resource_id}
+    return _scan_draws(probe, draws)
 
 
 # ---------------------------------------------------------------------------

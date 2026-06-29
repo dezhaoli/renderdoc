@@ -274,6 +274,8 @@ void AutomationBridge::dispatch(QLocalSocket *client, const QJsonObject &req)
     ok = cmd_ctx_get_resource_name(params, result, errCode, errMsg);
   else if(method == QStringLiteral("gui.load_capture"))
     ok = cmd_gui_load_capture(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.scan_draws"))
+    ok = cmd_replay_scan_draws(params, result, errCode, errMsg);
   else
   {
     sendError(client, id, RDMCP_ERR_METHOD_NOT_FOUND, lit("unknown method: ") + method);

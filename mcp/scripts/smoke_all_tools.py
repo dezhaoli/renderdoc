@@ -106,6 +106,10 @@ if shader_rid:
         lambda: server.find_draws_by_shader.fn(shader_name=needle))
     run(f"find_draws_by_resource({shader_rid!r})",
         lambda: server.find_draws_by_resource.fn(resource_id=shader_rid))
+    # texture-name search hits the same batched scan_draws path; we pass a
+    # broad-ish needle so the candidate id set isn't empty on most captures.
+    run("find_draws_by_texture('tex')",
+        lambda: server.find_draws_by_texture.fn(texture_name="tex"))
 
 # textures / buffers
 texs = run("get_texture_info (probe textures list via client)",
