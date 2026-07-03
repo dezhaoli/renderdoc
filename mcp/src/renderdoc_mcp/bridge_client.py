@@ -112,17 +112,45 @@ class BridgeClient:
     # ------------------------------------------------------------------
     # protocol
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Call a bridge RPC. `timeout` (seconds) overrides the default 30s
+        socket timeout for this single call - use it for commands that
+        genuinely take minutes (full-frame overview, mass scans). Pass `0`
+        or a negative value to disable the timeout entirely.
+        """
         with self._lock:
             try:
-                return self._call_locked(method, params)
+                return self._call_locked(method, params, timeout)
             except (OSError, ConnectionResetError):
                 # Stale connection (qrenderdoc closed). Reconnect once and retry.
                 self._drop()
-                return self._call_locked(method, params)
+                return self._call_locked(method, params, timeout)
 
-    def _call_locked(self, method: str, params: dict | None) -> dict:
+    def _call_locked(
+        self,
+        method: str,
+        params: dict | None,
+        timeout: float | None = None,
+    ) -> dict:
         self._ensure_connected()
+        assert self._sock is not None
+        prev_timeout = self._sock.gettimeout()
+        if timeout is not None:
+            # `None` means "blocking forever"; we map any non-positive value
+            # to that to make "no timeout" easy to express from Python tools.
+            self._sock.settimeout(timeout if timeout > 0 else None)
+        try:
+            return self._do_rpc(method, params)
+        finally:
+            if timeout is not None:
+                self._sock.settimeout(prev_timeout)
+
+    def _do_rpc(self, method: str, params: dict | None) -> dict:
         assert self._sock is not None
 
         rid = self._next_id

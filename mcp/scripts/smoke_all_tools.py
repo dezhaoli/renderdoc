@@ -137,5 +137,50 @@ run("get_action_timings", lambda: server.get_action_timings.fn())
 run("list_captures(/Users/dezhaoli/Desktop)",
     lambda: {"count": server.list_captures.fn("/Users/dezhaoli/Desktop").get("count")})
 
+# ---------------------------------------------------------------------------
+# P6 tools: cbuffer / shader replace / debug pixel / pixel history
+# (Conditional on driver capabilities; failures here are informational, not
+# fatal for the overall smoke.)
+
+# get_constant_buffer_contents - find any stage with a cbuffer and read it.
+if pipe and pipe.get("shaders"):
+    cb_target_stage = None
+    for sname, info in pipe["shaders"].items():
+        cbs = info.get("constant_buffers") or []
+        if cbs:
+            cb_target_stage = sname
+            break
+    if cb_target_stage:
+        run(f"get_constant_buffer_contents(stage={cb_target_stage}, idx=0)",
+            lambda: server.get_constant_buffer_contents.fn(
+                event_id=eid, stage=cb_target_stage, cbuffer_index=0))
+    else:
+        print("[skip] no cbuffer bound at chosen draw")
+
+# Driver-capability-gated tools. We just smoke that they reach the bridge;
+# expect to see a clean error envelope on captures where the feature is off.
+if status.get("api"):
+    print("\n--- driver capability gated tools (may report unsupported) ---")
+    run(f"debug_pixel(eid={eid}, x=0, y=0)",
+        lambda: server.debug_pixel.fn(event_id=eid, x=0, y=0))
+
+    # pixel_history needs a render target id. Take the first RT from pipe.
+    rts = (pipe or {}).get("renderTargets") or []
+    if rts:
+        rt_id = rts[0].get("resourceId")
+        if rt_id:
+            run(f"pixel_history({rt_id!r}, x=0, y=0)",
+                lambda: server.pixel_history.fn(resource_id=rt_id, x=0, y=0, event_id=eid))
+    else:
+        print("[skip] no render target bound at chosen draw")
+
+    # NOTE: replace_shader_source is exercised by a dedicated standalone test
+    # (mcp/scripts/test_replace_shader.py). It is intentionally NOT included
+    # in this smoke - a single bad invocation (wrong RT format, syntactically
+    # bad source, ...) drops the remote adb replay connection and forces a
+    # capture reload, which makes the smoke unreliable when chained with the
+    # other tools. Keep this smoke focused on read-only / safe tools.
+    print("[skip] replace_shader_source — see test_replace_shader.py")
+
 print(f"\n=== smoke done: {PASSES} passed, {FAILS} failed ===")
 sys.exit(0 if FAILS == 0 else 3)

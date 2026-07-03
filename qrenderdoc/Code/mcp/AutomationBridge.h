@@ -140,6 +140,24 @@ private:
   bool cmd_replay_scan_draws(const QJsonObject &params, QJsonValue &result, int &errCode,
                              QString &errMsg);
 
+  // P6: shader edit/replace + pixel debug + pixel history.
+  bool cmd_replay_replace_shader_source(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                        QString &errMsg);
+  bool cmd_replay_revert_shader_replacement(const QJsonObject &params, QJsonValue &result,
+                                            int &errCode, QString &errMsg);
+  bool cmd_replay_debug_pixel(const QJsonObject &params, QJsonValue &result, int &errCode,
+                              QString &errMsg);
+  bool cmd_replay_pixel_history(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                QString &errMsg);
+
+  // P7: full-frame visual overview. Iterates draw actions, snapshots the
+  // bound colour/depth target after each draw, packs all thumbnails into a
+  // single grid PNG with the eid burned onto every cell, and emits a sidecar
+  // JSON with row-major metadata. Long-running (~minutes for hundreds of
+  // draws on remote replay) so callers must bump their RPC timeout.
+  bool cmd_replay_get_frame_overview(const QJsonObject &params, QJsonValue &result, int &errCode,
+                                     QString &errMsg);
+
   ICaptureContext &m_Ctx;
   QLocalServer *m_Server = NULL;
   QString m_ServerName;

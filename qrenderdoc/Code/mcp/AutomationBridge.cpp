@@ -276,6 +276,16 @@ void AutomationBridge::dispatch(QLocalSocket *client, const QJsonObject &req)
     ok = cmd_gui_load_capture(params, result, errCode, errMsg);
   else if(method == QStringLiteral("replay.scan_draws"))
     ok = cmd_replay_scan_draws(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.replace_shader_source"))
+    ok = cmd_replay_replace_shader_source(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.revert_shader_replacement"))
+    ok = cmd_replay_revert_shader_replacement(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.debug_pixel"))
+    ok = cmd_replay_debug_pixel(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.pixel_history"))
+    ok = cmd_replay_pixel_history(params, result, errCode, errMsg);
+  else if(method == QStringLiteral("replay.get_frame_overview"))
+    ok = cmd_replay_get_frame_overview(params, result, errCode, errMsg);
   else
   {
     sendError(client, id, RDMCP_ERR_METHOD_NOT_FOUND, lit("unknown method: ") + method);

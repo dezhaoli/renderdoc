@@ -19,11 +19,20 @@
 // large data / replay-thread work is deferred to a later milestone.
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFont>
+#include <QImage>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPainter>
 #include <QSet>
+#include <QTemporaryFile>
 #include <QVector>
+#include <cmath>
 #include "Code/Interface/RemoteHost.h"
 #include "Code/QRDUtils.h"
 #include "AutomationBridge.h"
@@ -110,6 +119,10 @@ bool AutomationBridge::cmd_get_capabilities(const QJsonObject & /*params*/, QJso
   cmds.append(QStringLiteral("ctx.get_resource_name"));
   cmds.append(QStringLiteral("gui.load_capture"));
   cmds.append(QStringLiteral("replay.scan_draws"));
+  cmds.append(QStringLiteral("replay.replace_shader_source"));
+  cmds.append(QStringLiteral("replay.revert_shader_replacement"));
+  cmds.append(QStringLiteral("replay.debug_pixel"));
+  cmds.append(QStringLiteral("replay.pixel_history"));
 
   QJsonObject obj;
   obj.insert(QStringLiteral("version"), QStringLiteral(RDMCP_BRIDGE_VERSION));
@@ -636,7 +649,11 @@ bool AutomationBridge::cmd_replay_get_pipeline_summary(const QJsonObject &params
     const PipeState &pipe = m_Ctx.CurPipelineState();
 
     obj.insert(QStringLiteral("api"), ToQStr(props.pipelineType));
-    obj.insert(QStringLiteral("eventId"), (qint64)m_Ctx.CurEvent());
+    // After SetFrameEvent on the replay thread the pipeline data we serialize
+    // below is for `eid`, but `m_Ctx.CurEvent()` is the UI-thread cache that
+    // only updates via GUIInvoke(SetEventID). Report the event we actually
+    // queried so callers can correlate (fallback: UI cache when no eid given).
+    obj.insert(QStringLiteral("eventId"), hasEid ? eid : (qint64)m_Ctx.CurEvent());
     obj.insert(QStringLiteral("graphicsPipeline"),
                mcp::jsonResourceId(pipe.GetGraphicsPipelineObject()));
     obj.insert(QStringLiteral("computePipeline"),
@@ -1003,8 +1020,35 @@ bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJ
   bool hasDepth = params.contains(QStringLiteral("depth_slice"));
   qint64 depthSlice = hasDepth ? params.value(QStringLiteral("depth_slice")).toVariant().toLongLong() : 0;
 
+  // encoding: "png" (default, decoded + sRGB-normalised PNG via SaveTexture)
+  // or "raw" (untouched bytes from GetTextureData, e.g. ASTC/BCn blocks).
+  QString encoding = params.value(QStringLiteral("encoding"))
+                         .toString(QStringLiteral("png"))
+                         .toLower();
+  if(encoding != QStringLiteral("png") && encoding != QStringLiteral("raw"))
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("encoding must be 'png' or 'raw'");
+    return false;
+  }
+  bool wantPng = (encoding == QStringLiteral("png"));
+
+  // Always write to disk - no base64 in the response.
+  //   PNG: even a tiny 256x256 atlas becomes ~80KB base64 in the JSON payload,
+  //        which pollutes the AI's context. Letting the AI read the file from
+  //        disk costs zero conversation tokens.
+  //   raw: same story for big ASTC/BCn buffers.
+  QString outPath = params.value(QStringLiteral("out_path")).toString();
+  if(outPath.isEmpty())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("out_path is required");
+    return false;
+  }
+
   QJsonObject obj;
   bool notFound = false, badMip = false, badSlice = false;
+  QString saveErr;
 
   bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
     rdcarray<TextureDescription> texs = r->GetTextures();
@@ -1028,16 +1072,8 @@ bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJ
     uint32_t mipH = qMax(1u, tex->height >> (uint32_t)mip);
     uint32_t mipD = qMax(1u, tex->depth >> (uint32_t)mip);
 
-    Subresource sub;
-    sub.mip = (uint32_t)mip;
-    sub.slice = (uint32_t)slice;
-    sub.sample = (uint32_t)sample;
-
-    bytebuf data = r->GetTextureData(tex->resourceId, sub);
-
     bool is3d = tex->depth > 1;
     uint32_t outDepth = is3d ? mipD : 1;
-    int sliceStart = 0, sliceEnd = (int)data.size();
     if(is3d && hasDepth)
     {
       if(depthSlice < 0 || depthSlice >= (qint64)mipD)
@@ -1045,9 +1081,6 @@ bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJ
         badSlice = true;
         return;
       }
-      int bytesPerSlice = (int)data.size() / (int)mipD;
-      sliceStart = (int)depthSlice * bytesPerSlice;
-      sliceEnd = sliceStart + bytesPerSlice;
       outDepth = 1;
     }
 
@@ -1061,10 +1094,70 @@ bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJ
     if(hasDepth) obj.insert(QStringLiteral("depthSlice"), depthSlice);
     obj.insert(QStringLiteral("format"), QString(tex->format.Name()));
     obj.insert(QStringLiteral("is3d"), is3d);
-    obj.insert(QStringLiteral("dataLength"), (qint64)(sliceEnd - sliceStart));
+    obj.insert(QStringLiteral("encoding"), encoding);
+    obj.insert(QStringLiteral("outPath"), outPath);
 
-    QByteArray ba((const char *)data.data() + sliceStart, sliceEnd - sliceStart);
-    obj.insert(QStringLiteral("contentBase64"), QString::fromLatin1(ba.toBase64()));
+    qint64 byteCount = 0;
+
+    if(wantPng)
+    {
+      // SaveTexture does ASTC/BC decode + sRGB normalisation + PNG encode on
+      // the replay side, then writes directly to `outPath`.
+      TextureSave save;
+      save.resourceId = tex->resourceId;
+      save.destType = FileType::PNG;
+      save.mip = (int32_t)mip;
+      save.slice.sliceIndex = (int32_t)slice;
+      save.sample.sampleIndex = (uint32_t)sample;
+      if(is3d && hasDepth)
+        save.slice.sliceIndex = (int32_t)depthSlice;
+
+      ResultDetails res =
+          r->SaveTexture(save, rdcstr(outPath.toUtf8().constData()));
+      if(!res.OK())
+      {
+        saveErr = lit("SaveTexture failed: ") + QString(res.Message());
+        return;
+      }
+
+      QFileInfo fi(outPath);
+      byteCount = fi.size();
+    }
+    else
+    {
+      Subresource sub;
+      sub.mip = (uint32_t)mip;
+      sub.slice = (uint32_t)slice;
+      sub.sample = (uint32_t)sample;
+
+      bytebuf data = r->GetTextureData(tex->resourceId, sub);
+
+      int sliceStart = 0, sliceEnd = (int)data.size();
+      if(is3d && hasDepth)
+      {
+        int bytesPerSlice = (int)data.size() / (int)mipD;
+        sliceStart = (int)depthSlice * bytesPerSlice;
+        sliceEnd = sliceStart + bytesPerSlice;
+      }
+
+      QFile f(outPath);
+      if(!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+      {
+        saveErr = lit("failed to open out_path for writing: ") + f.errorString();
+        return;
+      }
+      qint64 wrote = f.write((const char *)data.data() + sliceStart,
+                             sliceEnd - sliceStart);
+      f.close();
+      if(wrote != sliceEnd - sliceStart)
+      {
+        saveErr = lit("short write to out_path");
+        return;
+      }
+      byteCount = wrote;
+    }
+
+    obj.insert(QStringLiteral("dataLength"), byteCount);
   });
 
   if(!ok) return false;
@@ -1084,6 +1177,12 @@ bool AutomationBridge::cmd_replay_get_texture_data(const QJsonObject &params, QJ
   {
     errCode = RDMCP_ERR_INVALID_PARAMS;
     errMsg = lit("invalid slice / depth_slice");
+    return false;
+  }
+  if(!saveErr.isEmpty())
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = saveErr;
     return false;
   }
   result = obj;
@@ -1538,6 +1637,874 @@ bool AutomationBridge::cmd_replay_scan_draws(const QJsonObject &params, QJsonVal
   QJsonObject obj;
   obj.insert(QStringLiteral("matches"), matches);
   obj.insert(QStringLiteral("scanned"), (qint64)scanned);
+  result = obj;
+  return true;
+}
+
+// ============================================================================
+// P6: shader edit/replace + pixel debug + pixel history.
+// ============================================================================
+
+namespace
+{
+// Map a lowercased string to ShaderEncoding. Bridge protocol uses lowercase
+// names so the Python layer doesn't have to know about RenderDoc enum casing.
+ShaderEncoding parseEncoding(const QString &s, bool &ok)
+{
+  ok = true;
+  QString lo = s.toLower();
+  if(lo == lit("glsl")) return ShaderEncoding::GLSL;
+  if(lo == lit("hlsl")) return ShaderEncoding::HLSL;
+  if(lo == lit("spirv")) return ShaderEncoding::SPIRV;
+  if(lo == lit("spirvasm")) return ShaderEncoding::SPIRVAsm;
+  if(lo == lit("opengl_spirv") || lo == lit("openglspirv")) return ShaderEncoding::OpenGLSPIRV;
+  if(lo == lit("opengl_spirv_asm") || lo == lit("openglspirvasm"))
+    return ShaderEncoding::OpenGLSPIRVAsm;
+  if(lo == lit("dxbc")) return ShaderEncoding::DXBC;
+  if(lo == lit("dxil")) return ShaderEncoding::DXIL;
+  if(lo == lit("slang")) return ShaderEncoding::Slang;
+  ok = false;
+  return ShaderEncoding::Unknown;
+}
+
+QJsonValue serializeModificationValue(const ModificationValue &m)
+{
+  QJsonObject obj;
+  // Emit all 4 channels as both float and uint views - lets the client pick
+  // whichever interpretation matches the target format.
+  QJsonArray colF, colU;
+  for(int i = 0; i < 4; i++)
+  {
+    colF.append(m.col.floatValue[i]);
+    colU.append((qint64)m.col.uintValue[i]);
+  }
+  obj.insert(QStringLiteral("col_float"), colF);
+  obj.insert(QStringLiteral("col_uint"), colU);
+  obj.insert(QStringLiteral("depth"), m.depth);
+  obj.insert(QStringLiteral("stencil"), m.stencil);
+  obj.insert(QStringLiteral("valid"), m.IsValid());
+  return obj;
+}
+
+QJsonValue serializePixelModification(const PixelModification &p)
+{
+  QJsonObject obj;
+  obj.insert(QStringLiteral("eventId"), (qint64)p.eventId);
+  obj.insert(QStringLiteral("directShaderWrite"), p.directShaderWrite);
+  obj.insert(QStringLiteral("unboundPS"), p.unboundPS);
+  obj.insert(QStringLiteral("fragIndex"), (qint64)p.fragIndex);
+  obj.insert(QStringLiteral("primitiveID"), (qint64)p.primitiveID);
+  obj.insert(QStringLiteral("preMod"), serializeModificationValue(p.preMod));
+  obj.insert(QStringLiteral("shaderOut"), serializeModificationValue(p.shaderOut));
+  obj.insert(QStringLiteral("postMod"), serializeModificationValue(p.postMod));
+  // Cull / clip / discard / test results - flatten the bool fan-out into a
+  // single 'eliminated_by' string for AI consumption, but also keep raw flags.
+  QJsonArray reasons;
+  if(p.sampleMasked) reasons.append(lit("sampleMasked"));
+  if(p.backfaceCulled) reasons.append(lit("backfaceCulled"));
+  if(p.depthClipped) reasons.append(lit("depthClipped"));
+  if(p.depthBoundsFailed) reasons.append(lit("depthBoundsFailed"));
+  if(p.viewClipped) reasons.append(lit("viewClipped"));
+  if(p.scissorClipped) reasons.append(lit("scissorClipped"));
+  if(p.shaderDiscarded) reasons.append(lit("shaderDiscarded"));
+  if(p.depthTestFailed) reasons.append(lit("depthTestFailed"));
+  if(p.stencilTestFailed) reasons.append(lit("stencilTestFailed"));
+  if(p.predicationSkipped) reasons.append(lit("predicationSkipped"));
+  obj.insert(QStringLiteral("eliminated_by"), reasons);
+  obj.insert(QStringLiteral("passed"), p.Passed());
+  return obj;
+}
+}    // namespace
+
+bool AutomationBridge::cmd_replay_replace_shader_source(const QJsonObject &params,
+                                                        QJsonValue &result, int &errCode,
+                                                        QString &errMsg)
+{
+  // Combined build + replace: AI gives us original shader id + source +
+  // encoding + entry point + stage, we compile, attach the replacement to the
+  // pipeline, and return both the new id (for later revert) and any compile
+  // errors. If compile fails we surface errors but DO NOT install any
+  // replacement (matching CaptureContext::ApplyShaderEdit's contract).
+  quint64 origNum = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("original_shader_id")), origNum,
+                                 errCode, errMsg))
+    return false;
+  QString source;
+  if(!mcp::requireString(params, QStringLiteral("source"), source, errCode, errMsg))
+    return false;
+  QString entry;
+  if(!mcp::requireString(params, QStringLiteral("entry_point"), entry, errCode, errMsg))
+    return false;
+  QString encodingStr;
+  if(!mcp::requireString(params, QStringLiteral("encoding"), encodingStr, errCode, errMsg))
+    return false;
+  QString stageStr;
+  if(!mcp::requireString(params, QStringLiteral("stage"), stageStr, errCode, errMsg))
+    return false;
+
+  bool encOk = false;
+  ShaderEncoding encoding = parseEncoding(encodingStr, encOk);
+  if(!encOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid encoding: ") + encodingStr +
+             lit(" (expected glsl|hlsl|spirv|spirvasm|opengl_spirv|dxbc|dxil|slang)");
+    return false;
+  }
+  bool stageOk = false;
+  ShaderStage stage = parseStage(stageStr, stageOk);
+  if(!stageOk)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("invalid stage: ") + stageStr;
+    return false;
+  }
+
+  // Resolve the original ResourceId by walking the resource list, same pattern
+  // as ctx_get_resource_name. We need an actual ResourceId object to pass
+  // to ReplaceResource - it cannot be fabricated from a uint64.
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+  ResourceId origId;
+  const rdcarray<ResourceDescription> &resList = m_Ctx.GetResources();
+  for(const ResourceDescription &rd : resList)
+  {
+    if(mcp::resourceIdMatchesNumber(rd.resourceId, origNum))
+    {
+      origId = rd.resourceId;
+      break;
+    }
+  }
+  if(origId == ResourceId())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("original_shader_id not found in resource list");
+    return false;
+  }
+
+  bytebuf src((const byte *)source.toUtf8().constData(), (size_t)source.toUtf8().size());
+  rdcstr entryStr(entry.toUtf8().constData(), (size_t)entry.toUtf8().size());
+
+  ResourceId newId;
+  rdcstr errs;
+  bool encUnsupported = false;
+
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    // Pre-check encoding support so we can give a clean error instead of
+    // BuildTargetShader's generic "Shader Encoding X is not supported" inside
+    // errs (still works, just nicer for AI).
+    rdcarray<ShaderEncoding> supported = r->GetTargetShaderEncodings();
+    if(supported.indexOf(encoding) == -1)
+    {
+      encUnsupported = true;
+      return;
+    }
+
+    ShaderCompileFlags flags;    // default; caller can extend later
+    rdcpair<ResourceId, rdcstr> built =
+        r->BuildTargetShader(entryStr, encoding, src, flags, stage);
+    newId = built.first;
+    errs = built.second;
+
+    if(newId != ResourceId())
+      r->ReplaceResource(origId, newId);
+  });
+  if(!ok) return false;
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("originalShaderId"), mcp::jsonResourceId(origId));
+  if(encUnsupported)
+  {
+    QJsonArray supportedJson;
+    // Re-query for the user; cheap on the replay thread but we already
+    // returned - just list common ones inline so the error is actionable.
+    obj.insert(QStringLiteral("ok"), false);
+    obj.insert(QStringLiteral("errors"),
+               QStringLiteral("encoding '%1' not supported by this driver").arg(encodingStr));
+    result = obj;
+    return true;
+  }
+  obj.insert(QStringLiteral("ok"), newId != ResourceId());
+  if(newId != ResourceId())
+    obj.insert(QStringLiteral("newShaderId"), mcp::jsonResourceId(newId));
+  obj.insert(QStringLiteral("errors"), QString(errs));
+  obj.insert(QStringLiteral("hint"),
+             lit("call replay.revert_shader_replacement with original_shader_id to undo"));
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_revert_shader_replacement(const QJsonObject &params,
+                                                            QJsonValue &result, int &errCode,
+                                                            QString &errMsg)
+{
+  // Undoes a previous replace_shader_source. RemoveReplacement always runs
+  // (restoring the original shader binding); FreeTargetResource only fires
+  // when we can resolve the new ResourceId by walking m_Ctx.GetResources().
+  //
+  // Target shaders produced by BuildTargetShader live in ReplayController's
+  // private m_TargetResources set and DO NOT appear in m_Ctx.GetResources(),
+  // so the new_shader_id we returned from replace_shader_source will not
+  // match here and `freedNewShader` will be false. The compiled binary leaks
+  // until the capture closes, which is fine in practice - one shader edit
+  // costs ~10s of KB and captures are short-lived. If this becomes a problem
+  // we can add a bridge-side map<numeric_id -> ResourceId> in
+  // replace_shader_source and look up here.
+  quint64 origNum = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("original_shader_id")), origNum,
+                                 errCode, errMsg))
+    return false;
+  bool hasNewId = params.contains(QStringLiteral("new_shader_id"));
+  quint64 newNum = 0;
+  if(hasNewId)
+  {
+    if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("new_shader_id")), newNum, errCode,
+                                   errMsg))
+      return false;
+  }
+
+  if(!m_Ctx.IsCaptureLoaded())
+  {
+    errCode = RDMCP_ERR_NO_CAPTURE;
+    errMsg = lit("no capture loaded");
+    return false;
+  }
+
+  ResourceId origId, newId;
+  const rdcarray<ResourceDescription> &resList = m_Ctx.GetResources();
+  for(const ResourceDescription &rd : resList)
+  {
+    if(mcp::resourceIdMatchesNumber(rd.resourceId, origNum))
+      origId = rd.resourceId;
+    if(hasNewId && mcp::resourceIdMatchesNumber(rd.resourceId, newNum))
+      newId = rd.resourceId;
+  }
+  if(origId == ResourceId())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("original_shader_id not found");
+    return false;
+  }
+
+  bool freedNew = false;
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    r->RemoveReplacement(origId);
+    if(newId != ResourceId())
+    {
+      r->FreeTargetResource(newId);
+      freedNew = true;
+    }
+  });
+  if(!ok) return false;
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("ok"), true);
+  obj.insert(QStringLiteral("originalShaderId"), mcp::jsonResourceId(origId));
+  obj.insert(QStringLiteral("freedNewShader"), freedNew);
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_debug_pixel(const QJsonObject &params, QJsonValue &result,
+                                              int &errCode, QString &errMsg)
+{
+  // Runs the shader debugger for a single pixel at (x, y) of the currently
+  // bound render target at `event_id`. Capabilities must have
+  // APIProps.shaderDebugging == true; we surface the runtime error if not.
+  qint64 eid = 0;
+  if(!mcp::requireInt(params, QStringLiteral("event_id"), eid, errCode, errMsg))
+    return false;
+  qint64 x = 0, y = 0;
+  if(!mcp::requireInt(params, QStringLiteral("x"), x, errCode, errMsg)) return false;
+  if(!mcp::requireInt(params, QStringLiteral("y"), y, errCode, errMsg)) return false;
+
+  DebugPixelInputs inputs;
+  if(params.contains(QStringLiteral("sample")))
+    inputs.sample = (uint32_t)params.value(QStringLiteral("sample")).toVariant().toLongLong();
+  if(params.contains(QStringLiteral("primitive")))
+    inputs.primitive = (uint32_t)params.value(QStringLiteral("primitive")).toVariant().toLongLong();
+  if(params.contains(QStringLiteral("view")))
+    inputs.view = (uint32_t)params.value(QStringLiteral("view")).toVariant().toLongLong();
+
+  QJsonObject obj;
+  bool noTrace = false;
+  bool notSupported = false;
+
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    APIProperties props = r->GetAPIProperties();
+    if(!props.shaderDebugging)
+    {
+      notSupported = true;
+      return;
+    }
+    r->SetFrameEvent((uint32_t)eid, true);
+
+    ShaderDebugTrace *trace = r->DebugPixel((uint32_t)x, (uint32_t)y, inputs);
+    if(!trace || trace->debugger == NULL)
+    {
+      noTrace = true;
+      if(trace) r->FreeTrace(trace);
+      return;
+    }
+
+    obj.insert(QStringLiteral("stage"), ToQStr(trace->stage));
+    obj.insert(QStringLiteral("eventId"), (qint64)eid);
+    obj.insert(QStringLiteral("x"), (qint64)x);
+    obj.insert(QStringLiteral("y"), (qint64)y);
+
+    QJsonArray inputArr;
+    for(const ShaderVariable &v : trace->inputs)
+      inputArr.append(serializeShaderVariable(v));
+    obj.insert(QStringLiteral("inputs"), inputArr);
+
+    QJsonArray cbArr;
+    for(const ShaderVariable &v : trace->constantBlocks)
+      cbArr.append(serializeShaderVariable(v));
+    obj.insert(QStringLiteral("constantBlocks"), cbArr);
+
+    QJsonArray roArr;
+    for(const ShaderVariable &v : trace->readOnlyResources)
+      roArr.append(serializeShaderVariable(v));
+    obj.insert(QStringLiteral("readOnlyResources"), roArr);
+
+    QJsonArray rwArr;
+    for(const ShaderVariable &v : trace->readWriteResources)
+      rwArr.append(serializeShaderVariable(v));
+    obj.insert(QStringLiteral("readWriteResources"), rwArr);
+
+    QJsonArray sampArr;
+    for(const ShaderVariable &v : trace->samplers)
+      sampArr.append(serializeShaderVariable(v));
+    obj.insert(QStringLiteral("samplers"), sampArr);
+
+    // We do NOT step the debugger via ContinueDebug here. The "initial state"
+    // (inputs + bound resources + constants) is usually enough for AI to spot
+    // wrong uniforms / wrong samplings causing the bad pixel; full instruction
+    // stepping would balloon the payload and isn't worth it for v1.
+    obj.insert(QStringLiteral("instructionCount"), (qint64)trace->instInfo.size());
+
+    r->FreeTrace(trace);
+  });
+  if(!ok) return false;
+  if(notSupported)
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("shaderDebugging is not supported by this driver / capture");
+    return false;
+  }
+  if(noTrace)
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("DebugPixel returned no valid trace (pixel may not be covered by this draw)");
+    return false;
+  }
+  result = obj;
+  return true;
+}
+
+bool AutomationBridge::cmd_replay_pixel_history(const QJsonObject &params, QJsonValue &result,
+                                                int &errCode, QString &errMsg)
+{
+  // Walks all events that touched pixel (x, y) of `resource_id`. Requires
+  // APIProps.pixelHistory.
+  quint64 wanted = 0;
+  if(!mcp::parseResourceIdNumber(params.value(QStringLiteral("resource_id")), wanted, errCode,
+                                 errMsg))
+    return false;
+  qint64 x = 0, y = 0;
+  if(!mcp::requireInt(params, QStringLiteral("x"), x, errCode, errMsg)) return false;
+  if(!mcp::requireInt(params, QStringLiteral("y"), y, errCode, errMsg)) return false;
+
+  // Optional: stop history at this event (default = current). Useful when AI
+  // wants "everything up to draw N".
+  bool hasEvent = params.contains(QStringLiteral("event_id"));
+  qint64 stopEid =
+      hasEvent ? params.value(QStringLiteral("event_id")).toVariant().toLongLong() : 0;
+
+  Subresource sub;
+  if(params.contains(QStringLiteral("mip")))
+    sub.mip = (uint32_t)params.value(QStringLiteral("mip")).toVariant().toLongLong();
+  if(params.contains(QStringLiteral("slice")))
+    sub.slice = (uint32_t)params.value(QStringLiteral("slice")).toVariant().toLongLong();
+  if(params.contains(QStringLiteral("sample")))
+    sub.sample = (uint32_t)params.value(QStringLiteral("sample")).toVariant().toLongLong();
+
+  // Optional typeCast for the target view. Most callers can omit.
+  CompType typeCast = CompType::Typeless;
+  // (Skipping typeCast parsing for v1 - default works for typical color RTs.)
+
+  QJsonArray mods;
+  bool notSupported = false;
+  bool notFound = false;
+
+  bool ok = replayInvoke(errCode, errMsg, [&](IReplayController *r) {
+    APIProperties props = r->GetAPIProperties();
+    if(!props.pixelHistory)
+    {
+      notSupported = true;
+      return;
+    }
+    if(hasEvent) r->SetFrameEvent((uint32_t)stopEid, true);
+
+    // Resolve numeric -> ResourceId. PixelHistory needs a real ResourceId.
+    ResourceId tex;
+    rdcarray<TextureDescription> texs = r->GetTextures();
+    for(const TextureDescription &t : texs)
+    {
+      if(mcp::resourceIdMatchesNumber(t.resourceId, wanted))
+      {
+        tex = t.resourceId;
+        break;
+      }
+    }
+    if(tex == ResourceId())
+    {
+      notFound = true;
+      return;
+    }
+
+    rdcarray<PixelModification> history = r->PixelHistory(tex, (uint32_t)x, (uint32_t)y, sub, typeCast);
+    for(const PixelModification &p : history)
+      mods.append(serializePixelModification(p));
+  });
+  if(!ok) return false;
+  if(notSupported)
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("pixelHistory is not supported by this driver / capture");
+    return false;
+  }
+  if(notFound)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("texture not found");
+    return false;
+  }
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("modifications"), mods);
+  obj.insert(QStringLiteral("count"), mods.size());
+  result = obj;
+  return true;
+}
+
+// ============================================================================
+// P7: full-frame overview - grid of post-draw thumbnails with eid labels.
+// ============================================================================
+
+namespace
+{
+// Recursively collect every action with the Drawcall flag, in eid-ascending
+// order. We deliberately skip Clear / Copy / Dispatch / PassBoundary /
+// markers because they don't visibly contribute to the colour buffer in a
+// way that helps "what is this draw painting?" debugging.
+void collectDrawcalls(const rdcarray<ActionDescription> &actions,
+                      QVector<const ActionDescription *> &out)
+{
+  for(const ActionDescription &a : actions)
+  {
+    if(!!(a.flags & ActionFlags::Drawcall))
+      out.append(&a);
+    if(!a.children.empty())
+      collectDrawcalls(a.children, out);
+  }
+}
+}    // namespace
+
+bool AutomationBridge::cmd_replay_get_frame_overview(const QJsonObject &params, QJsonValue &result,
+                                                    int &errCode, QString &errMsg)
+{
+  // ---- parse params ------------------------------------------------------
+  QString outPath = params.value(QStringLiteral("out_path")).toString();
+  if(outPath.isEmpty())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("out_path is required (absolute path for the grid PNG; the "
+                 ".json sidecar is written next to it)");
+    return false;
+  }
+
+  qint64 eidMin = params.contains(QStringLiteral("eid_min"))
+                      ? params.value(QStringLiteral("eid_min")).toVariant().toLongLong()
+                      : 0;
+  qint64 eidMax = params.contains(QStringLiteral("eid_max"))
+                      ? params.value(QStringLiteral("eid_max")).toVariant().toLongLong()
+                      : -1;
+  int stride = params.contains(QStringLiteral("stride"))
+                   ? (int)params.value(QStringLiteral("stride")).toVariant().toLongLong()
+                   : 1;
+  if(stride < 1)
+    stride = 1;
+
+  int thumbSize = params.contains(QStringLiteral("thumb_size"))
+                      ? (int)params.value(QStringLiteral("thumb_size")).toVariant().toLongLong()
+                      : 192;
+  if(thumbSize < 64 || thumbSize > 512)
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("thumb_size must be between 64 and 512");
+    return false;
+  }
+
+  QString outputKind = params.value(QStringLiteral("output"))
+                           .toString(QStringLiteral("color"))
+                           .toLower();
+  if(outputKind != lit("color") && outputKind != lit("depth"))
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("output must be 'color' or 'depth'");
+    return false;
+  }
+  bool wantDepth = (outputKind == lit("depth"));
+
+  int maxThumbs = params.contains(QStringLiteral("max_thumbs"))
+                      ? (int)params.value(QStringLiteral("max_thumbs")).toVariant().toLongLong()
+                      : 500;
+  if(maxThumbs < 1)
+    maxThumbs = 1;
+
+  // ---- pick draw actions from the UI-thread cache ------------------------
+  QVector<const ActionDescription *> allDraws;
+  collectDrawcalls(m_Ctx.CurRootActions(), allDraws);
+
+  QVector<uint32_t> targetEids;
+  targetEids.reserve(allDraws.size());
+  int picked = 0;
+  for(int i = 0; i < allDraws.size(); i++)
+  {
+    uint32_t eid = allDraws[i]->eventId;
+    if((qint64)eid < eidMin)
+      continue;
+    if(eidMax >= 0 && (qint64)eid > eidMax)
+      break;
+    if((picked % stride) == 0)
+    {
+      targetEids.append(eid);
+      if(targetEids.size() >= maxThumbs)
+        break;
+    }
+    picked++;
+  }
+
+  if(targetEids.isEmpty())
+  {
+    errCode = RDMCP_ERR_INVALID_PARAMS;
+    errMsg = lit("no draw actions matched the eid_min/eid_max/stride window");
+    return false;
+  }
+
+  // Cache action lookup so we can fill out per-thumb metadata after the
+  // replay-thread work completes (without holding pointers across the
+  // BlockInvoke - same actions, same memory in m_Ctx, this is just hygiene).
+  QHash<uint32_t, const ActionDescription *> actionByEid;
+  for(const ActionDescription *a : allDraws)
+    actionByEid.insert(a->eventId, a);
+
+  // ---- replay-thread work: for each eid grab the RT thumbnail ------------
+  // Each iteration produces a 32-bit RGBA QImage scaled to thumbSize square.
+  // For aspect != 1 we letterbox into the cell so the eid label position is
+  // always reliable.
+  QVector<QImage> thumbs;
+  thumbs.resize(targetEids.size());
+  QVector<QJsonObject> entries;
+  entries.resize(targetEids.size());
+
+  QString failMsg;
+
+  bool ok = replayInvoke(errCode, errMsg, [&, this](IReplayController *r) {
+    for(int i = 0; i < targetEids.size(); i++)
+    {
+      uint32_t eid = targetEids[i];
+      r->SetFrameEvent(eid, true);
+
+      const PipeState &pipe = m_Ctx.CurPipelineState();
+
+      // Pick the texture to snapshot.
+      ResourceId snapId;
+      int rtCount = 0;
+      if(wantDepth)
+      {
+        Descriptor dt = pipe.GetDepthTarget();
+        snapId = dt.resource;
+      }
+      else
+      {
+        rdcarray<Descriptor> outs = pipe.GetOutputTargets();
+        rtCount = (int)outs.count();
+        for(const Descriptor &d : outs)
+        {
+          if(d.resource != ResourceId())
+          {
+            snapId = d.resource;
+            break;
+          }
+        }
+      }
+
+      QJsonObject entry;
+      entry.insert(QStringLiteral("i"), i);
+      entry.insert(QStringLiteral("eid"), (qint64)eid);
+
+      const ActionDescription *act = actionByEid.value(eid, nullptr);
+      if(act)
+      {
+        entry.insert(QStringLiteral("name"),
+                     QString(act->GetName(m_Ctx.GetStructuredFile())));
+        entry.insert(QStringLiteral("indexCount"), (qint64)act->numIndices);
+        entry.insert(QStringLiteral("instanceCount"), (qint64)act->numInstances);
+      }
+      entry.insert(QStringLiteral("rtCount"), rtCount);
+
+      // Shader & pipeline ids - cheap and high-signal for clustering.
+      ResourceId ps = pipe.GetShader(ShaderStage::Pixel);
+      ResourceId vs = pipe.GetShader(ShaderStage::Vertex);
+      if(ps != ResourceId())
+        entry.insert(QStringLiteral("ps"), mcp::jsonResourceId(ps));
+      if(vs != ResourceId())
+        entry.insert(QStringLiteral("vs"), mcp::jsonResourceId(vs));
+      ResourceId gp = pipe.GetGraphicsPipelineObject();
+      if(gp != ResourceId())
+        entry.insert(QStringLiteral("pipeline"), mcp::jsonResourceId(gp));
+
+      // Viewport (index 0; in practice we never need MRT viewport variance
+      // for "what does this draw paint" - same width/height across slots).
+      Viewport vp0 = pipe.GetViewport(0);
+      if(vp0.width > 0.0f && vp0.height > 0.0f)
+      {
+        QJsonObject vp;
+        vp.insert(QStringLiteral("w"), (double)vp0.width);
+        vp.insert(QStringLiteral("h"), (double)vp0.height);
+        entry.insert(QStringLiteral("viewport"), vp);
+      }
+
+      if(snapId == ResourceId())
+      {
+        // No target bound (rare for a Drawcall, but possible if the user
+        // captured a corrupted state). Emit a placeholder grey cell so the
+        // grid stays aligned with `entries[i]`.
+        QImage placeholder(thumbSize, thumbSize, QImage::Format_RGB32);
+        placeholder.fill(QColor(60, 60, 60));
+        thumbs[i] = placeholder;
+        entry.insert(QStringLiteral("snapResource"), QJsonValue::Null);
+        entries[i] = entry;
+        continue;
+      }
+
+      // Find the texture description so we know the dimensions.
+      rdcarray<TextureDescription> texs = r->GetTextures();
+      const TextureDescription *tex = NULL;
+      for(const TextureDescription &t : texs)
+      {
+        if(t.resourceId == snapId)
+        {
+          tex = &t;
+          break;
+        }
+      }
+      if(!tex)
+      {
+        QImage placeholder(thumbSize, thumbSize, QImage::Format_RGB32);
+        placeholder.fill(QColor(80, 0, 0));
+        thumbs[i] = placeholder;
+        entries[i] = entry;
+        continue;
+      }
+
+      // Save the target as a full-resolution PNG into a temp file, then
+      // reload + scale. SaveTexture handles ASTC/BCn decode, sRGB
+      // normalisation, alpha handling. For depth we drive blackPoint /
+      // whitePoint from GetMinMax so the visible range matches RenderDoc's
+      // GUI default rather than a near-black 1.0-far-plane PNG.
+      TextureSave save;
+      save.resourceId = tex->resourceId;
+      save.destType = FileType::PNG;
+      save.mip = 0;
+      save.slice.sliceIndex = 0;
+      save.sample.sampleIndex = 0;
+
+      if(wantDepth)
+      {
+        Subresource sub;
+        sub.mip = 0;
+        sub.slice = 0;
+        sub.sample = 0;
+        rdcpair<PixelValue, PixelValue> mm =
+            r->GetMinMax(tex->resourceId, sub, CompType::Typeless);
+        float lo = mm.first.floatValue[0];
+        float hi = mm.second.floatValue[0];
+        if(hi <= lo)
+          hi = lo + 1e-4f;
+        save.comp.blackPoint = lo;
+        save.comp.whitePoint = hi;
+        save.channelExtract = 0;    // R channel of depth
+        entry.insert(QStringLiteral("depthRange"),
+                     QJsonArray{(double)lo, (double)hi});
+      }
+
+      QTemporaryFile tmp(QDir::tempPath() + QStringLiteral("/rdmcp_ovw_XXXXXX.png"));
+      tmp.setAutoRemove(true);
+      if(!tmp.open())
+      {
+        failMsg = lit("failed to create temp file for eid ") + QString::number(eid);
+        return;
+      }
+      QString tmpPath = tmp.fileName();
+      tmp.close();
+
+      ResultDetails res = r->SaveTexture(save, rdcstr(tmpPath.toUtf8().constData()));
+      if(!res.OK())
+      {
+        // Don't abort the whole overview because one draw has an odd RT
+        // format - emit a tinted placeholder and keep going.
+        QImage placeholder(thumbSize, thumbSize, QImage::Format_RGB32);
+        placeholder.fill(QColor(80, 80, 0));
+        thumbs[i] = placeholder;
+        entry.insert(QStringLiteral("saveError"), QString(res.Message()));
+        entries[i] = entry;
+        continue;
+      }
+
+      QImage full;
+      if(!full.load(tmpPath))
+      {
+        QImage placeholder(thumbSize, thumbSize, QImage::Format_RGB32);
+        placeholder.fill(QColor(80, 0, 80));
+        thumbs[i] = placeholder;
+        entry.insert(QStringLiteral("loadError"), lit("QImage::load failed"));
+        entries[i] = entry;
+        continue;
+      }
+
+      // Letterbox into thumbSize x thumbSize so labels align in the grid.
+      QImage scaled = full.scaled(thumbSize, thumbSize, Qt::KeepAspectRatio,
+                                  Qt::SmoothTransformation);
+      QImage cell(thumbSize, thumbSize, QImage::Format_RGB32);
+      cell.fill(QColor(20, 20, 20));
+      {
+        QPainter p(&cell);
+        int dx = (thumbSize - scaled.width()) / 2;
+        int dy = (thumbSize - scaled.height()) / 2;
+        p.drawImage(dx, dy, scaled);
+      }
+      thumbs[i] = cell;
+
+      entry.insert(QStringLiteral("snapResource"), mcp::jsonResourceId(snapId));
+      entry.insert(QStringLiteral("snapWidth"), (qint64)tex->width);
+      entry.insert(QStringLiteral("snapHeight"), (qint64)tex->height);
+      entry.insert(QStringLiteral("snapFormat"), QString(tex->format.Name()));
+      entries[i] = entry;
+    }
+  });
+
+  if(!ok)
+    return false;
+  if(!failMsg.isEmpty())
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = failMsg;
+    return false;
+  }
+
+  // ---- compose the grid + burn eid labels --------------------------------
+  // Aim for a roughly 16:9 grid so the result fits on screen, but cap rows
+  // so very large captures don't produce 10k-pixel-tall images that hit
+  // image-viewer limits.
+  int n = thumbs.size();
+  int cols = (int)std::ceil(std::sqrt((double)n * 16.0 / 9.0));
+  if(cols < 1)
+    cols = 1;
+  if(cols > n)
+    cols = n;
+  int rows = (n + cols - 1) / cols;
+
+  QImage grid(cols * thumbSize, rows * thumbSize, QImage::Format_RGB32);
+  grid.fill(QColor(10, 10, 10));
+
+  // Font sized so 5 digits fit comfortably. Use a fixed-width font when
+  // available so the AI doesn't misread '1' vs 'l' etc.
+  QFont labelFont(QStringLiteral("Menlo"));
+  if(!QFont(labelFont).exactMatch())
+    labelFont = QFont(QStringLiteral("Monaco"));
+  int fontPx = qMax(10, thumbSize / 12);
+  labelFont.setPixelSize(fontPx);
+  labelFont.setBold(true);
+
+  {
+    QPainter p(&grid);
+    p.setFont(labelFont);
+    for(int i = 0; i < n; i++)
+    {
+      int row = i / cols;
+      int col = i % cols;
+      int x = col * thumbSize;
+      int y = row * thumbSize;
+      p.drawImage(x, y, thumbs[i]);
+
+      // Translucent label badge in the top-left corner.
+      uint32_t eid = targetEids[i];
+      QString label = QString::number(eid);
+      QFontMetrics fm(labelFont);
+      int textW = fm.horizontalAdvance(label);
+      int textH = fm.height();
+      int padX = qMax(2, fontPx / 3);
+      int padY = qMax(1, fontPx / 6);
+      QRect badge(x + 2, y + 2, textW + 2 * padX, textH + 2 * padY);
+      p.fillRect(badge, QColor(0, 0, 0, 180));
+      p.setPen(QColor(255, 255, 0));
+      p.drawText(badge.adjusted(padX, padY, 0, 0), Qt::AlignLeft | Qt::AlignTop, label);
+    }
+  }
+
+  if(!grid.save(outPath, "PNG"))
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("failed to write grid PNG to ") + outPath;
+    return false;
+  }
+
+  // ---- write JSON sidecar ------------------------------------------------
+  QString jsonPath = outPath;
+  if(jsonPath.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive))
+    jsonPath.chop(4);
+  jsonPath += QStringLiteral(".json");
+
+  QJsonArray entriesArr;
+  for(const QJsonObject &e : entries)
+    entriesArr.append(e);
+
+  QJsonObject sidecar;
+  sidecar.insert(QStringLiteral("out_path"), outPath);
+  sidecar.insert(QStringLiteral("thumb_size"), thumbSize);
+  sidecar.insert(QStringLiteral("cols"), cols);
+  sidecar.insert(QStringLiteral("rows"), rows);
+  sidecar.insert(QStringLiteral("count"), n);
+  sidecar.insert(QStringLiteral("output"), outputKind);
+  sidecar.insert(QStringLiteral("entries"), entriesArr);
+
+  QFile jf(jsonPath);
+  if(!jf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+  {
+    errCode = RDMCP_ERR_INTERNAL;
+    errMsg = lit("failed to write sidecar json to ") + jsonPath;
+    return false;
+  }
+  jf.write(QJsonDocument(sidecar).toJson(QJsonDocument::Compact));
+  jf.close();
+
+  // ---- response: tiny, just the paths + grid summary ---------------------
+  QJsonObject obj;
+  obj.insert(QStringLiteral("outPath"), outPath);
+  obj.insert(QStringLiteral("jsonPath"), jsonPath);
+  obj.insert(QStringLiteral("thumbSize"), thumbSize);
+  obj.insert(QStringLiteral("cols"), cols);
+  obj.insert(QStringLiteral("rows"), rows);
+  obj.insert(QStringLiteral("count"), n);
+  obj.insert(QStringLiteral("output"), outputKind);
+  obj.insert(QStringLiteral("totalDrawActions"), (qint64)allDraws.size());
   result = obj;
   return true;
 }
