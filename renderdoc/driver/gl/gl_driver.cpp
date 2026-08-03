@@ -5207,6 +5207,19 @@ bool WrappedOpenGL::ProcessChunk(ReadSerialiser &ser, GLChunk chunk)
     case GLChunk::glGetPerfQueryIdByNameINTEL:
     case GLChunk::glGetPerfQueryInfoINTEL:
 
+    // EGLImage cannot be serialized — on replay the texture will be uninitialized.
+    // The chunk is still serialized so the stream order is preserved.
+    case GLChunk::glEGLImageTargetTexture2DOES:
+    {
+      GLenum target = eGL_NONE;
+      uint64_t imageptr = 0;
+      SERIALISE_ELEMENT(target).Hidden();
+      SERIALISE_ELEMENT(imageptr).Hidden();
+      SERIALISE_CHECK_READ_ERRORS();
+      // No-op on replay: the EGLImage source doesn't exist.
+      return true;
+    }
+
     case GLChunk::Max:
       RDCERR("Unexpected chunk %s, or missing case for processing! Skipping...",
              ToStr(chunk).c_str());

@@ -905,6 +905,47 @@ void WrappedOpenGL::glGenerateMipmap(GLenum target)
     Common_glGenerateTextureMipmapEXT(GetCtxData().GetActiveTexRecord(target), target);
 }
 
+void WrappedOpenGL::glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image)
+{
+  // EGLImage is external memory (camera, hardware decoder, etc.) that we cannot
+  // serialize. Just pass through and mark the texture as externally modified so
+  // replay doesn't try to recreate it from stale data.
+  MarkReferencedWhileCapturing(GetCtxData().GetActiveTexRecord(target), eFrameRef_ReadBeforeWrite);
+
+  SERIALISE_TIME_CALL(GL.glEGLImageTargetTexture2DOES(target, image));
+
+  if(IsActiveCapturing(m_State))
+  {
+    USE_SCRATCH_SERIALISER();
+    SCOPED_SERIALISE_CHUNK(gl_CurChunk);
+    Serialise_glEGLImageTargetTexture2DOES(ser, target, image);
+
+    GetContextRecord()->AddChunk(scope.Get());
+  }
+}
+
+template <typename SerialiserType>
+bool WrappedOpenGL::Serialise_glEGLImageTargetTexture2DOES(SerialiserType &ser, GLenum target,
+                                                           GLeglImageOES image)
+{
+  // EGLImage cannot be serialized — on replay the texture will be uninitialized
+  // (black). This is acceptable because the only alternative is disabling
+  // capture entirely.
+  SERIALISE_ELEMENT(target).Hidden();
+  uint64_t imageptr = (uint64_t)(uintptr_t)image;
+  SERIALISE_ELEMENT(imageptr).Hidden();
+
+  SERIALISE_CHECK_READ_ERRORS();
+
+  // On replay, do nothing — the EGLImage source doesn't exist.
+  // The texture will be black/uninitialized, but the capture won't be disabled.
+
+  return true;
+}
+
+INSTANTIATE_FUNCTION_SERIALISED(void, glEGLImageTargetTexture2DOES, GLenum target,
+                                GLeglImageOES image);
+
 void WrappedOpenGL::glGenerateMultiTexMipmapEXT(GLenum texunit, GLenum target)
 {
   MarkReferencedWhileCapturing(GetCtxData().GetTexUnitRecord(target, texunit),
