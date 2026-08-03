@@ -232,6 +232,26 @@ public:
       return true;
     }
 
+    // For non-file streams, avoid a single giant reserve/alloc when skipping
+    // large chunks (e.g. corrupted chunk length over sockets). Consume in
+    // bounded slices so malformed lengths fail gracefully instead of aborting on
+    // OOM in AllocAlignedBuffer.
+    if((m_Sock || m_Decompressor) && numBytes > Available())
+    {
+      const uint64_t skipChunk = 1024ULL * 1024ULL;
+
+      while(numBytes > 0)
+      {
+        uint64_t chunk = RDCMIN(numBytes, skipChunk);
+        if(!Read(NULL, chunk))
+          return false;
+
+        numBytes -= chunk;
+      }
+
+      return true;
+    }
+
     return Read(NULL, numBytes);
   }
 

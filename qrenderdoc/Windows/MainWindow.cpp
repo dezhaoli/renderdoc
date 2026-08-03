@@ -2226,6 +2226,24 @@ void MainWindow::statusDoubleClicked(QMouseEvent *event)
 
 void MainWindow::OnCaptureLoaded()
 {
+  // CaptureContext invokes this callback before m_LoadInProgress is cleared. Retry at a bounded
+  // interval and avoid queueing duplicate retries, otherwise we can spin the UI thread.
+  if(m_Ctx.IsCaptureLoading())
+  {
+    if(!m_OnCaptureLoadedRetryPending)
+    {
+      m_OnCaptureLoadedRetryPending = true;
+      QTimer::singleShot(50, this, [this]() {
+        m_OnCaptureLoadedRetryPending = false;
+        if(m_Ctx.IsCaptureLoaded())
+          OnCaptureLoaded();
+      });
+    }
+    return;
+  }
+
+  m_OnCaptureLoadedRetryPending = false;
+
   // at first only allow the default save for temporary captures. It should be disabled if we have
   // loaded a 'permanent' capture from disk and haven't made any changes. It will be enabled as soon
   // as any changes are made.
@@ -3066,6 +3084,11 @@ void MainWindow::loadLayout_triggered()
 
 void MainWindow::updateToolsMenuOptions()
 {
+  // While capture loading is still in progress, querying remote dependency state can race with
+  // load-thread access to ICaptureAccess.
+  if(m_Ctx.IsCaptureLoading())
+    return;
+
   if(m_Ctx.Replay().GetCaptureAccess())
   {
     m_Ctx.Replay().AsyncInvoke([this](IReplayController *) {

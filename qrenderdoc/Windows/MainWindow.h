@@ -271,6 +271,7 @@ private:
 
   bool m_messageAlternate = false;
 
+  bool m_OnCaptureLoadedRetryPending = false;
   bool m_OwnTempCapture = false;
 
   QString m_LastSaveCapturePath;

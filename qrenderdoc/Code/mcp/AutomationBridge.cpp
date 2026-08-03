@@ -135,9 +135,11 @@ void AutomationBridge::onClientReadyRead()
   if(!client)
     return;
 
-  QByteArray &buf = m_RxBuffers[client];
-  buf.append(client->readAll());
+  auto it = m_RxBuffers.find(client);
+  if(it == m_RxBuffers.end())
+    return;
 
+  it.value().append(client->readAll());
   drainClient(client);
 }
 
@@ -155,10 +157,14 @@ void AutomationBridge::onClientDisconnected()
 // buffer, dispatch each, and leave any partial trailing data for the next read.
 void AutomationBridge::drainClient(QLocalSocket *client)
 {
-  QByteArray &buf = m_RxBuffers[client];
-
   while(true)
   {
+    auto it = m_RxBuffers.find(client);
+    if(it == m_RxBuffers.end())
+      return;
+
+    QByteArray &buf = it.value();
+
     int headerEnd = buf.indexOf("\r\n\r\n");
     if(headerEnd < 0)
       return;    // wait for more header data

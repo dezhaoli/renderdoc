@@ -225,6 +225,15 @@ bool StreamReader::Reserve(uint64_t numBytes)
 {
   RDCASSERT(m_Sock || m_File || m_Decompressor);
 
+  // For streaming sources an absurd reserve request usually means corrupted packet/chunk length.
+  // Refuse it early so we don't call AllocAlignedBuffer with near-arbitrary sizes and abort.
+  if((m_Sock || m_Decompressor) && numBytes > 256ULL * 1024ULL * 1024ULL)
+  {
+    SET_ERROR_RESULT(m_Error, ResultCode::FileCorrupted,
+                     "Unreasonable streaming read request of %llu bytes", numBytes);
+    return false;
+  }
+
   // store old buffer and the read data, so we can move it into the new buffer
   byte *oldBuffer = m_BufferBase;
 
