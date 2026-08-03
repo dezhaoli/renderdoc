@@ -11,6 +11,7 @@ import base64
 import datetime
 import os
 import re
+import tempfile
 from typing import Literal
 
 from fastmcp import FastMCP
@@ -31,6 +32,91 @@ def _extract_numeric_id(rid_str: str) -> int:
     if not m:
         raise ValueError(f"invalid resource id: {rid_str!r}")
     return int(m.group(1))
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s or "unknown"
+
+
+def _shader_text_extension(target: str, encoding: str | None) -> str:
+    t = (target or "").lower()
+    e = (encoding or "").lower()
+    if "glsl" in t or "gles" in t:
+        return ".glsl"
+    if "hlsl" in t:
+        return ".hlsl"
+    if "msl" in t or "metal" in t:
+        return ".metal"
+    if "spir-v" in t or "spirv" in t:
+        return ".spvasm"
+    if "dxbc" in t:
+        return ".dxbc.txt"
+    if "dxil" in t:
+        return ".dxil.txt"
+    if e == "glsl":
+        return ".glsl"
+    if e == "hlsl":
+        return ".hlsl"
+    if e in {"spirv", "opengl_spirv", "spirvasm"}:
+        return ".spvasm"
+    if e == "dxbc":
+        return ".dxbc.txt"
+    if e == "dxil":
+        return ".dxil.txt"
+    return ".txt"
+
+
+def _is_glsl_target(target: str | None) -> bool:
+    t = (target or "").lower()
+    return "glsl" in t or "gles" in t
+
+
+def _is_spirv_target(target: str | None) -> bool:
+    t = (target or "").lower()
+    return "spir-v" in t or "spirv" in t
+
+
+def _shader_text_format(target: str, encoding: str | None) -> str:
+    t = (target or "").lower()
+    e = (encoding or "").lower()
+    if "glsl" in t or "gles" in t:
+        return "glsl"
+    if "spir-v" in t or "spirv" in t:
+        return "spirv"
+    if "hlsl" in t:
+        return "hlsl"
+    if "msl" in t or "metal" in t:
+        return "msl"
+    if "dxbc" in t:
+        return "dxbc"
+    if "dxil" in t:
+        return "dxil"
+    if e in {"opengl_spirv", "spirv", "spirvasm"}:
+        return "spirv"
+    if e:
+        return e
+    return "unknown"
+
+
+def _dump_shader_text(
+    event_id: int,
+    stage: str,
+    target: str,
+    encoding: str | None,
+    text: str,
+) -> tuple[str, str]:
+    base_dir = os.path.join(tempfile.gettempdir(), "renderdoc-mcp", "shader-dumps")
+    os.makedirs(base_dir, exist_ok=True)
+
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    stem = f"shader_e{event_id}_{_slug(stage)}_{_slug(target)}_{ts}"
+    out_path = os.path.join(base_dir, stem + _shader_text_extension(target, encoding))
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+    return out_path, _shader_text_format(target, encoding)
 
 
 def _flatten_actions(roots: list[dict]) -> list[dict]:
@@ -551,25 +637,39 @@ def get_shader_info(
     event_id: int,
     stage: Literal["vertex", "hull", "domain", "geometry", "pixel", "compute"],
 ) -> dict:
-    """Shader resource id, entry point, disassembly, constant block / resource binding metadata."""
+    """Get shader text as a file path (token-safe), with minimal metadata.
+
+    Strategy:
+      1) try GLES/OpenGL GLSL targets first (`gles`/`opengl`/`glsl`/`spirv-cross`),
+      2) fallback to SPIR-V (`spir-v`/`spirv`),
+      3) otherwise keep the first successful disassembly target.
+
+    Returns only what downstream editing needs: `resource_id`, `entry_point`,
+    `out_path`, `format`.
+    """
     refl = bridge.call("replay.get_shader_reflection", {"event_id": event_id, "stage": stage})
     info = {
         "resource_id": refl.get("resourceId"),
         "entry_point": refl.get("entryPoint"),
-        "stage": stage,
-        "encoding": refl.get("encoding"),
-        "constant_buffers": refl.get("constantBlocks", []),
-        "resources": [
-            *[{**r, "access": "ReadOnly"} for r in refl.get("readOnlyResources", [])],
-            *[{**r, "access": "ReadWrite"} for r in refl.get("readWriteResources", [])],
-        ],
     }
+
     try:
-        disasm = bridge.call("replay.disassemble_shader", {"event_id": event_id, "stage": stage})
-        info["disassembly"] = disasm.get("disassembly", "")
-        info["disassembly_target"] = disasm.get("target")
+        chosen = _disassemble_shader_with_fallback(event_id, stage)
+        chosen_target = chosen.get("target", "")
+        text = chosen.get("disassembly", "")
+        out_path, shader_format = _dump_shader_text(
+            event_id=event_id,
+            stage=stage,
+            target=chosen_target or "unknown",
+            encoding=refl.get("encoding"),
+            text=text,
+        )
+
+        info["out_path"] = out_path
+        info["format"] = shader_format
     except BridgeError as e:
         info["disassembly_error"] = str(e)
+
     return info
 
 
@@ -592,8 +692,7 @@ def get_constant_buffer_contents(
     Discovery flow:
       1. `get_pipeline_state(event_id)` -> see `shaders.<stage>.constant_buffers`
          list to know which cbuffers are bound.
-      2. `get_shader_info(event_id, stage)` -> `constant_buffers[i]` gives the
-         name + `cbuffer_index` (==i) for each constant block.
+      2. Use the corresponding `cbuffer_index` (slot index) from that list.
       3. Call this tool with that index.
 
     `array_index` is only relevant for shader-side arrays of constant blocks
@@ -742,8 +841,8 @@ def replace_shader_source(
          The shader output type MUST match the RT channel count exactly:
          R32G32_FLOAT -> `vec2`, R8G8B8A8_UNORM/R*RGBA* -> `vec4`,
          single-channel -> `float`, etc.
-      3. `get_shader_info(target_event_id, stage)` -> use `disassembly` as the
-         starting source.
+      3. `get_shader_info(target_event_id, stage)` -> read the shader text from
+         returned `out_path` as the starting source.
       4. Edit and call this tool with the same `entry_point` as reported by
          `get_shader_info`. If `ok=false`, read `errors`; if `ok=true`, all
          subsequent replays use the patched shader.
